@@ -194,6 +194,22 @@ class PyConnector():
             raise
 
     @tracelog
+    def capture_server_checkpoint(self):
+        """Capture server battle state without consuming the current decision."""
+        assert self.thread.is_alive(), "VCMI thread is dead."
+        return self._connector.capture_server_checkpoint(self.side)
+
+    @tracelog
+    def checkpoint(self):
+        assert self.thread.is_alive(), "VCMI thread is dead."
+        return self._connector.checkpoint(self.side)
+
+    @tracelog
+    def restore(self, checkpoint, *, finish=False):
+        assert self.thread.is_alive(), "VCMI thread is dead."
+        return self._connector.restore(self.side, checkpoint, finish)
+
+    @tracelog
     def render(self):
         try:
             assert self.thread.is_alive(), "VCMI thread is dead."
@@ -235,6 +251,7 @@ class PyConnector():
         else:
             from ...connectors.rel import connector_v15
 
+        print("VCMI connector kwargs: %s" % str(kwargs))
         self.logger.debug("VCMI connector kwargs: %s" % str(kwargs))
         self._connector = connector_v15.ThreadConnector(
             maxlogs=self.maxlogs,

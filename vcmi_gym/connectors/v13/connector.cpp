@@ -31,6 +31,7 @@ namespace Connector::V13 {
                 int,                    // randomObstacles
                 int,                    // townChance
                 int,                    // warmachineChance
+                bool,                   // useCreatureSpells
                 bool,                   // mirrorArmies
                 bool,                   // randomArmies
                 int,                    // randomArmyValueMin
@@ -75,6 +76,7 @@ namespace Connector::V13 {
                 py::arg("randomHeroes"),
                 py::arg("randomObstacles"),
                 py::arg("townChance"),
+                py::arg("useCreatureSpells"),
                 py::arg("warmachineChance"),
                 py::arg("mirrorArmies"),
                 py::arg("randomArmies"),

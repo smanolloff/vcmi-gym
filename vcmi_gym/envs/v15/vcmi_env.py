@@ -144,6 +144,11 @@ class AttrsSpace(gym.spaces.Space):
         return np.stack([self.attrs_space.sample() for _ in range(num_edges)])
 
 
+class BattleCheckpoint(NamedTuple):
+    engine: object
+    episode: dict
+
+
 class VcmiEnv(gym.Env):
     metadata = {"render_modes": ["ansi", "rgb_array"], "render_fps": 30}
 
@@ -223,6 +228,7 @@ class VcmiEnv(gym.Env):
         town_chance: int = 0,
         warmachine_chance: int = 0,
         random_terrain_chance: int = 0,
+        use_creature_spells: bool = False,
         mirror_armies: bool = False,
         random_armies: bool = False,
         random_army_value_min: int = 5000,
@@ -402,6 +408,7 @@ class VcmiEnv(gym.Env):
             randomObstacles=random_obstacles,
             townChance=town_chance,
             warmachineChance=warmachine_chance,
+            useCreatureSpells=use_creature_spells,
             mirrorArmies=mirror_armies,
             randomArmies=random_armies,
             randomArmyValueMin=random_army_value_min,
@@ -469,6 +476,29 @@ class VcmiEnv(gym.Env):
         info = self.__class__.build_info(obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total)
 
         return obs, rew, term, trunc, info
+
+    def checkpoint(self):
+        """Save the current decision and start a search session if none is active."""
+        engine = self.connector.checkpoint()
+        fields = (
+            "last_action", "steps_this_episode", "reward", "reward_total", "rewvals",
+            "rewvals_total", "reward_clip_abs_total", "reward_clip_abs_max", "terminated", "truncated",
+        )
+        return BattleCheckpoint(engine, {field: getattr(self, field) for field in fields})
+
+    def restore(self, checkpoint, *, finish=False):
+        """Rewind to a saved decision. With finish=True, resume normal finalization."""
+        obs = self.filter_obs(self.connector.restore(checkpoint.engine, finish=finish))
+        for field, value in checkpoint.episode.items():
+            setattr(self, field, value)
+        self.obs = obs
+        return obs
+
+    def end_search(self, root):
+        """Rewind to the root and end the search session without playing an action."""
+        return self.restore(root, finish=True)
+
+    finish_rollout = end_search
 
     @tracelog
     def reset(self, seed=None, options=None):

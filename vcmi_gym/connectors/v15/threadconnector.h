@@ -19,7 +19,11 @@
 #include <condition_variable>
 #include <thread>
 #include <atomic>
+#include <array>
 #include <deque>
+#include <future>
+#include <iostream>
+#include <variant>
 
 #include "ML/MLClient.h"
 #include "schema/v15/types.h"
@@ -40,7 +44,34 @@ namespace Connector::V15::Thread {
         const char* what() const noexcept override { return msg_.c_str(); }
     };
 
+    class ServerCheckpoint {
+        std::shared_ptr<const ML::BattleCheckpoint> snapshot;
+
+    public:
+        explicit ServerCheckpoint(std::shared_ptr<const ML::BattleCheckpoint> snapshot) : snapshot(std::move(snapshot)) {}
+    };
+
+    class DecisionCheckpoint {
+        friend class Connector;
+        std::shared_ptr<const ML::DecisionCheckpoint> snapshot;
+
+    public:
+        explicit DecisionCheckpoint(std::shared_ptr<const ML::DecisionCheckpoint> snapshot) : snapshot(std::move(snapshot)) {}
+    };
+
     class Connector {
+        using DecisionReply = std::variant<std::monostate, std::shared_ptr<const ML::BattleCheckpoint>, std::shared_ptr<const ML::DecisionCheckpoint>>;
+        enum class DecisionCommand { CaptureServer, Capture, Restore, Finish };
+        struct DecisionRequest {
+            DecisionCommand command;
+            std::shared_ptr<const ML::DecisionCheckpoint> checkpoint;
+            std::promise<DecisionReply> reply;
+            bool started = false;
+        };
+        std::array<std::shared_ptr<DecisionRequest>, 2> decisionRequests;
+        std::array<std::shared_ptr<const ML::DecisionCheckpoint>, 2> rolloutRoots;
+        DecisionReply requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> checkpoint = {});
+        void rewind(int side, const std::shared_ptr<const ML::DecisionCheckpoint> & checkpoint, bool finish);
         std::mutex m0;
         std::mutex m1;
         std::mutex m2;
@@ -58,7 +89,7 @@ namespace Connector::V15::Thread {
         // directly, as throws are not handled well in that case
         std::string _error;
 
-        ConnectorState connstate = ConnectorState::NEW;
+        std::atomic<ConnectorState> connstate = ConnectorState::NEW;
         std::deque<std::string> logs;
 
         const int maxlogs;
@@ -133,6 +164,7 @@ namespace Connector::V15::Thread {
             int randomObstacles,
             int townChance,
             int warmachineChance,
+            bool useCreatureSpells,
             bool mirrorArmies,
             bool randomArmies,
             int randomArmyValueMin,
@@ -180,6 +212,7 @@ namespace Connector::V15::Thread {
             .randomObstacles=randomObstacles,
             .townChance=townChance,
             .warmachineChance=warmachineChance,
+            .useCreatureSpells=useCreatureSpells,
             .mirrorArmies=mirrorArmies,
             .randomArmies=randomArmies,
             .randomArmyValueMin=randomArmyValueMin,
@@ -213,7 +246,8 @@ namespace Connector::V15::Thread {
             .statsPersistFreq=statsPersistFreq,
             .headless=true,
         })
-        {};
+        {
+        };
 
 
         // Observation structure (step(), reset()):
@@ -241,6 +275,9 @@ namespace Connector::V15::Thread {
         std::tuple<int, const py::dict> connect(int side);
         std::tuple<int, const py::dict> reset(int side);
         std::tuple<int, const py::dict> step(int side, MMAI::Schema::Action a);
+        ServerCheckpoint captureServerCheckpoint(int side);
+        DecisionCheckpoint checkpoint(int side);
+        py::dict restore(int side, const DecisionCheckpoint & checkpoint, bool finish);
         std::tuple<int, const std::string> render(int side);
         void shutdown();
         std::vector<std::string> getLogs();

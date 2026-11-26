@@ -8,6 +8,8 @@ namespace Connector::V15 {
     namespace py = pybind11;
 
     PYBIND11_MODULE(connector_v15, m) {
+        py::class_<Thread::ServerCheckpoint>(m, "ServerCheckpoint");
+        py::class_<Thread::DecisionCheckpoint>(m, "DecisionCheckpoint");
         py::class_<Thread::Connector, std::unique_ptr<Thread::Connector>>(m, "ThreadConnector")
             .def(py::init<
                 int,                    // maxlogs
@@ -25,6 +27,7 @@ namespace Connector::V15 {
                 int,                    // randomObstacles
                 int,                    // townChance
                 int,                    // warmachineChance
+                bool,                   // useCreatureSpells
                 bool,                   // mirrorArmies
                 bool,                   // randomArmies
                 int,                    // randomArmyValueMin
@@ -70,6 +73,7 @@ namespace Connector::V15 {
                 py::arg("randomObstacles"),
                 py::arg("townChance"),
                 py::arg("warmachineChance"),
+                py::arg("useCreatureSpells"),
                 py::arg("mirrorArmies"),
                 py::arg("randomArmies"),
                 py::arg("randomArmyValueMin"),
@@ -106,6 +110,9 @@ namespace Connector::V15 {
             .def("reset", &Thread::Connector::reset)
             .def("connect", &Thread::Connector::connect)
             .def("step", &Thread::Connector::step)
+            .def("capture_server_checkpoint", &Thread::Connector::captureServerCheckpoint)
+            .def("checkpoint", &Thread::Connector::checkpoint)
+            .def("restore", &Thread::Connector::restore, py::arg("side"), py::arg("checkpoint"), py::arg("finish") = false)
             .def("render", &Thread::Connector::render)
             .def("getLogs", &Thread::Connector::getLogs);
 

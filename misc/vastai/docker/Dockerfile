@@ -23,7 +23,6 @@ ENV ONNXRUNTIME_ROOT=/opt/onnxruntime \
 
 COPY . .
 
-# Benchmark model
 RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
     --mount=type=secret,id=aws_secret_key,env=AWS_SECRET_ACCESS_KEY \
     set -e \

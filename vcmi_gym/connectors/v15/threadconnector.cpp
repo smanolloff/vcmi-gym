@@ -312,11 +312,23 @@ namespace Connector::V15::Thread {
         auto &m = side ? m1 : m0;
         auto &cond = side ? cond1 : cond0;
 
-        ASSERT_STATE(funcname, expstate);
-
         LOGFMT("obtain lock%d", side);
         std::unique_lock lock(m);
         LOGFMT("obtain lock%d: done", side);
+        ASSERT_STATE(funcname, expstate);
+        if (decisionRequests.at(side))
+            throw VCMIConnectorException("Cannot submit an action during a checkpoint operation");
+        if (rolloutRoots.at(side) && action_ != MMAI::Schema::ACTION_RENDER_ANSI) {
+            if (action_ == MMAI::Schema::ACTION_RESET)
+                throw VCMIConnectorException("Cannot reset while a rollout is active");
+            using Global = S15::Graph::NodeAttributes::Global;
+            const auto * graph = extractSupplementaryData(state)->getGraph();
+            const auto * global = graph->getNodes(S15::Graph::ElementType::NODE_GLOBAL).at(0);
+            if (global->rawAttributes().at(EI(Global::BATTLE_WINNER)) != EI(S15::CombatResult::NONE))
+                throw VCMIConnectorException("Restore a checkpoint before stepping a terminal rollout");
+        }
+        if (action_ == MMAI::Schema::ACTION_REWIND)
+            throw VCMIConnectorException("Invalid battle action");
 
         LOGFMT("set this->action = %d", action_);
         action = action_;
@@ -359,6 +371,13 @@ namespace Connector::V15::Thread {
 
     std::tuple<int, const py::dict> Connector::reset(int side) {
         SHUTDOWN_PYTHON_RETURN(buildObsDict(state)); // reuse last state if shutting down
+        std::shared_ptr<const ML::DecisionCheckpoint> root;
+        {
+            std::unique_lock lock(side ? m1 : m0);
+            root = rolloutRoots.at(side);
+        }
+        if (root)
+            rewind(side, root, true);
         auto code = getState(__func__, side, MMAI::Schema::ACTION_RESET);
         const auto p_dict = buildObsDict(state);
         LOG("return p_dict");
@@ -366,11 +385,84 @@ namespace Connector::V15::Thread {
     }
 
     std::tuple<int, const py::dict> Connector::step(int side, MMAI::Schema::Action a) {
+        if (a == MMAI::Schema::ACTION_RESET)
+            return reset(side);
         SHUTDOWN_PYTHON_RETURN(buildObsDict(state)); // reuse last state if shutting down
         auto code = getState(__func__, side, a);
         const auto p_dict = buildObsDict(state);
         LOG("return p_dict");
         return {static_cast<int>(code), p_dict};
+    }
+
+    Connector::DecisionReply Connector::requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> snapshot) {
+        if (side != 0 && side != 1)
+            throw VCMIConnectorException("Invalid checkpoint side");
+
+        auto &m = side ? m1 : m0;
+        auto &cond = side ? cond1 : cond0;
+        auto &pending = decisionRequests.at(side);
+        auto request = std::make_shared<DecisionRequest>();
+        request->command = command;
+        request->checkpoint = std::move(snapshot);
+        auto result = request->reply.get_future();
+        {
+            std::unique_lock lock(m);
+            ASSERT_STATE(__func__, side ? ConnectorState::AWAITING_ACTION_1 : ConnectorState::AWAITING_ACTION_0);
+            if (_shutdown || pending)
+                throw VCMIConnectorException("Cannot run a checkpoint operation during shutdown or another operation");
+            pending = request;
+            cond.notify_all();
+        }
+
+        std::future_status status;
+        {
+            py::gil_scoped_release release;
+            status = vcmiTimeout < 0
+                ? (result.wait(), std::future_status::ready)
+                : result.wait_for(std::chrono::seconds(vcmiTimeout));
+        }
+        if (status != std::future_status::ready) {
+            std::unique_lock lock(m);
+            if (!request->started) {
+                pending.reset();
+                throw VCMIConnectorException("Timed out waiting for the checkpoint request");
+            }
+            lock.unlock();
+            py::gil_scoped_release release;
+            result.wait();
+        }
+        return result.get();
+    }
+
+    ServerCheckpoint Connector::captureServerCheckpoint(int side) {
+        return ServerCheckpoint(std::get<std::shared_ptr<const ML::BattleCheckpoint>>(requestDecision(side, DecisionCommand::CaptureServer)));
+    }
+
+    DecisionCheckpoint Connector::checkpoint(int side) {
+        if ((red == "MMAI_USER") == (blue == "MMAI_USER") || red == "MMAI_RANDOM" || blue == "MMAI_RANDOM")
+            throw VCMIConnectorException("Checkpoint requires one Python-controlled MMAI and a checkpointable opponent");
+        return DecisionCheckpoint(std::get<std::shared_ptr<const ML::DecisionCheckpoint>>(requestDecision(side, DecisionCommand::Capture)));
+    }
+
+    py::dict Connector::restore(int side, const DecisionCheckpoint & checkpoint, bool finish) {
+        rewind(side, checkpoint.snapshot, finish);
+        return buildObsDict(state);
+    }
+
+    void Connector::rewind(int side, const std::shared_ptr<const ML::DecisionCheckpoint> & checkpoint, bool finish) {
+        requestDecision(side, finish ? DecisionCommand::Finish : DecisionCommand::Restore, checkpoint);
+        auto &m = side ? m1 : m0;
+        auto &cond = side ? cond1 : cond0;
+        auto expected = side ? ConnectorState::AWAITING_ACTION_1 : ConnectorState::AWAITING_ACTION_0;
+        std::unique_lock lock(m);
+        std::function<bool()> ready = [this, expected] { return connstate == expected || _shutdown; };
+        ReturnCode result;
+        {
+            py::gil_scoped_release release;
+            result = cond_wait(__func__, side, cond, lock, vcmiTimeout, ready);
+        }
+        if (result != ReturnCode::OK)
+            throw VCMIConnectorException("Did not receive a fresh decision after restoring the battle");
     }
 
     // this is called by a VCMI thread (the runNetwork thread)
@@ -404,12 +496,56 @@ namespace Connector::V15::Thread {
         LOGFMT("cond%d.notify_one()", side);
         cond.notify_one();
 
-        std::function<bool()> pred = [this] { return connstate == ConnectorState::AWAITING_STATE || _shutdown; };
+        auto &pending = decisionRequests.at(side);
+        std::function<bool()> pred = [this, &pending] { return connstate == ConnectorState::AWAITING_STATE || pending || _shutdown; };
 
-        // Now wait again (will unblock once step/reset have been called)
-        LOGFMT("cond%1%.wait(lock%1%)", side);
-        auto res = cond_wait(__func__, side, cond, lock, userTimeout, pred);
-        LOGFMT("cond%1%.wait(lock%1%): done", side);
+        ReturnCode res;
+        for (;;) {
+            res = cond_wait(__func__, side, cond, lock, userTimeout, pred);
+            if (res != ReturnCode::OK || !pending)
+                break;
+
+            auto request = pending;
+            request->started = true;
+            DecisionReply reply;
+            std::exception_ptr failure;
+            const bool rewind = request->command == DecisionCommand::Restore || request->command == DecisionCommand::Finish;
+            lock.unlock();
+            try {
+                switch (request->command) {
+                    case DecisionCommand::CaptureServer:
+                        reply = ML::capture_server_checkpoint();
+                        break;
+                    case DecisionCommand::Capture:
+                        reply = ML::checkpoint(side);
+                        break;
+                    case DecisionCommand::Restore:
+                    case DecisionCommand::Finish:
+                        ML::restore_checkpoint(request->checkpoint, side, request->command == DecisionCommand::Finish);
+                        break;
+                }
+            } catch (const std::exception &) {
+                failure = std::current_exception();
+            }
+            lock.lock();
+            pending.reset();
+            if (failure) {
+                request->reply.set_exception(failure);
+                continue;
+            }
+            auto &root = rolloutRoots.at(side);
+            if (request->command == DecisionCommand::Capture && !root)
+                root = std::get<std::shared_ptr<const ML::DecisionCheckpoint>>(reply);
+            if (request->command == DecisionCommand::Finish)
+                root.reset();
+            if (rewind) {
+                state = nullptr;
+                connstate = ConnectorState::AWAITING_STATE;
+            }
+            request->reply.set_value(std::move(reply));
+            if (rewind)
+                return MMAI::Schema::ACTION_REWIND;
+        }
 
         SHUTDOWN_VCMI_RETURN(MMAI::Schema::ACTION_RESET);
 
