@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where   = ["src"]
 include = ["vcmi-gym*"]
-exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
+exclude = ["/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
 
 # [tool.setuptools.package-data]
 # vcmi-gym = [
@@ -27,7 +27,7 @@ exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
 
 [tool.ruff]
 line-length = 88
-extend-exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
+extend-exclude = ["/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
 
 [tool.ruff.lint]
 select = [

@@ -14,41 +14,45 @@
 # limitations under the License.
 # =============================================================================
 
-import time
-import torch
 import json
-from rl.algos.mppo_dna_gnn.mppo_dna_gnn import DNAModel
-from rl.algos.mppo_dna_gnn.dual_vec_env import DualVecEnv
+import time
+
+import torch
+
+from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
+from rl.v15.gnn_model import GNNModel
+from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
 
 
 def main():
     def model_factory():
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        with open("tukbajrv-202509211112-config.json", "r") as f:
+        with open("export/pdpspars-202610132318-config.json", "r") as f:
             cfg = json.load(f)
-        weights = torch.load("tukbajrv-202509211112-model-dna.pt", weights_only=True, map_location="cpu")
-        model = DNAModel(cfg["model"], device).eval()
+        weights = torch.load("pdpspars-202610132318-model-ppo.pt", weights_only=True, map_location="cpu")
+        model = GNNModel(
+            node_types=VcmiEnv.node_types(),
+            edge_types=VcmiEnv.filtered_edge_types(cfg["train"]["env_metas"][0]["kwargs"]["ignored_edges"]),
+            config=cfg["model"],
+        ).eval()
+        model.to(device)
         model.load_state_dict(weights, strict=True)
         return model
 
     NUM_ENVS = 10
+    env_meta_dict = {
+        "type": "BattleAI",
+        "num": NUM_ENVS,
+        "kwargs": {
+            "mapname": "gym/ml-mini.vmap",
+            "role": "defender",
+        }
+    }
 
-    venv_kwargs = dict(
-        env_kwargs=dict(
-            mapname="gym/generated/4096/4x1024.vmap",
-            role="defender",
-        ),
-        num_envs_stupidai=0,
-        num_envs_battleai=0,
-        num_envs_model=NUM_ENVS,
-        model_factory=model_factory,
-        e_max=3300
-    )
-
-    print(venv_kwargs)
+    print(env_meta_dict)
     print("")
 
-    venv = DualVecEnv(**venv_kwargs)
+    venv = DualVecEnv(seed=42, env_metas=[EnvMeta(**env_meta_dict)])
 
     total_vsteps = 1000
 
