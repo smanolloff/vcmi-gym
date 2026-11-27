@@ -14,16 +14,13 @@
 # limitations under the License.
 # =============================================================================
 
-import types
 import os
 import threading
 import warnings
 
-from collections import OrderedDict
-
 from ..util import log
 
-if (os.getenv("VCMIGYM_DEBUG", None) == "1"):
+if os.getenv("VCMIGYM_DEBUG", None) == "1":
     from ...connectors.build import exporter_v16 as exporter
 else:
     from ...connectors.rel import exporter_v16 as exporter
@@ -78,6 +75,7 @@ MAXLEN = 80
 #         self.links_dict = result.get_links_dict().items()
 #         self.errcode = result.get_errcode()
 
+
 def tracelog(func, maxlen=MAXLEN):
     if not TRACE:
         return func
@@ -91,13 +89,16 @@ def tracelog(func, maxlen=MAXLEN):
 
     return wrapper
 
-class PyConnector():
+
+class PyConnector:
     VCMI_STARTED = False
 
     #
     # MAIN PROCESS
     #
-    def __init__(self, loglevel, logtag, maxlogs, user_timeout, vcmi_timeout, boot_timeout, allow_retreat, main_connector=None):
+    def __init__(
+        self, loglevel, logtag, maxlogs, user_timeout, vcmi_timeout, boot_timeout, allow_retreat, main_connector=None
+    ):
         self.loglevel = loglevel
         self.logtag = f"PyConnector({logtag})"
         self.maxlogs = maxlogs
@@ -131,12 +132,7 @@ class PyConnector():
                 warnings.warn("PyConnector is already started")
                 return
 
-            self.thread = threading.Thread(
-                target=self.start_connector,
-                kwargs=kwargs,
-                name="VCMI",
-                daemon=True
-            )
+            self.thread = threading.Thread(target=self.start_connector, kwargs=kwargs, name="VCMI", daemon=True)
 
             self.thread.start()
             self.started.wait()
@@ -175,7 +171,7 @@ class PyConnector():
             assert code == 0, "bad return code: %s" % code
             return res
         except Exception as e:
-            self.logger.error(f"Exception caught: {str(e)}\nConnector log dump:")
+            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
             for msg in self._connector.getLogs():
                 print(msg)
             raise
@@ -188,7 +184,7 @@ class PyConnector():
             assert code == 0, "bad return code: %s" % code
             return res
         except Exception as e:
-            self.logger.error(f"Exception caught: {str(e)}\nConnector log dump:")
+            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
             for msg in self._connector.getLogs():
                 print(msg)
             raise
@@ -218,7 +214,7 @@ class PyConnector():
             assert code == 0, "bad return code: %s" % code
             return res
         except Exception as e:
-            self.logger.error(f"Exception caught: {str(e)}\nConnector log dump:")
+            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
             for msg in self._connector.getLogs():
                 print(msg)
             raise
@@ -250,7 +246,7 @@ class PyConnector():
             assert code == 0, "bad return code: %s" % code
             return res
         except Exception as e:
-            self.logger.error(f"Exception caught: {str(e)}\nConnector log dump:")
+            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
             for msg in self._connector.getLogs():
                 print(msg)
             raise
@@ -263,7 +259,7 @@ class PyConnector():
     def start_connector(self, **kwargs):
         self.logger.info("Starting VCMI")
 
-        if (os.getenv("VCMIGYM_DEBUG", None) == "1"):
+        if os.getenv("VCMIGYM_DEBUG", None) == "1":
             print("Using debug connector...")
             from ...connectors.build import connector_v16
         else:
@@ -276,7 +272,7 @@ class PyConnector():
             bootTimeout=self.boot_timeout,
             vcmiTimeout=self.vcmi_timeout,
             userTimeout=self.user_timeout,
-            **kwargs
+            **kwargs,
         )
 
         self.__class__.VCMI_STARTED = True

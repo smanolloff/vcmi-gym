@@ -1,4 +1,5 @@
-from typing import NamedTuple, Any
+from typing import Any, NamedTuple
+
 import numpy as np
 
 
@@ -82,10 +83,7 @@ def make_node_namedtuple_class(class_name: str, node_type_dict: dict[str, Any]):
             raise ValueError(f"Expected 1D row, got shape {row.shape}")
 
         if row.shape[0] != cls.__encoded_size__:
-            raise ValueError(
-                f"Expected encoded size {cls.__encoded_size__}, "
-                f"got {row.shape[0]}"
-            )
+            raise ValueError(f"Expected encoded size {cls.__encoded_size__}, got {row.shape[0]}")
 
         values = {}
         offset = 0
@@ -106,10 +104,7 @@ def make_node_namedtuple_class(class_name: str, node_type_dict: dict[str, Any]):
             raise ValueError(f"Expected 2D array of shape (N, D), got {arr.shape}")
 
         if arr.shape[1] != cls.__encoded_size__:
-            raise ValueError(
-                f"Expected encoded size {cls.__encoded_size__}, "
-                f"got {arr.shape[1]}"
-            )
+            raise ValueError(f"Expected encoded size {cls.__encoded_size__}, got {arr.shape[1]}")
 
         return [cls.decode_one(row) for row in arr]
 
@@ -127,6 +122,7 @@ def make_node_namedtuple_class(class_name: str, node_type_dict: dict[str, Any]):
     cls.decode = decode
 
     return cls
+
 
 def dump(namedtuples):
     if not isinstance(namedtuples, list):

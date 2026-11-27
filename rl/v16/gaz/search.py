@@ -13,9 +13,9 @@ class SearchResult:
     evaluated_actions: int
 
 
-def search(env, logits, predict_values, rng, *, budget, discount, gumbel_scale=1.0,
-           q_scale=5.1, topk=False):
-    """Return a move and a policy target, leaving the env at its real decision.
+def search(env, logits, predict_values, rng, *, budget, discount, gumbel_scale=1.0, q_scale=5.1, topk=False):
+    """
+    Return a move and a policy target, leaving the env at its real decision.
 
     `logits` follow `env.obs["active_action_ids"]`. `predict_values` takes a list
     of playable children, all from the root player's perspective. The v16 round

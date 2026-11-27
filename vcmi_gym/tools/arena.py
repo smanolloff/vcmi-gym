@@ -61,16 +61,19 @@ def main(model, venv, num_vsteps, num_reports, player, opponent, dual_venv_kwarg
         if stats.num_episodes > 0:
             winrates.append(stats.ep_is_success_mean)
 
-        print("%d%%... vstep=%d step=%d episode=%d resets: %d steps/s: %-6.0f resets/s: %-6.2f winrate=(%.0f%%)" % (
-            (100 // num_reports) * (i+1),
-            report_vsteps + report_vsteps*i,
-            venv.num_envs * (report_vsteps + report_vsteps*i),
-            sum(resets),
-            stats.num_episodes,
-            venv.num_envs * report_vsteps/s,
-            stats.num_episodes/s,
-            100 * stats.ep_is_success_mean
-        ))
+        print(
+            "%d%%... vstep=%d step=%d episode=%d resets: %d steps/s: %-6.0f resets/s: %-6.2f winrate=(%.0f%%)"
+            % (
+                (100 // num_reports) * (i + 1),
+                report_vsteps + report_vsteps * i,
+                venv.num_envs * (report_vsteps + report_vsteps * i),
+                sum(resets),
+                stats.num_episodes,
+                venv.num_envs * report_vsteps / s,
+                stats.num_episodes / s,
+                100 * stats.ep_is_success_mean,
+            )
+        )
 
     print("")
     print("*** Player: %s" % player)
@@ -80,18 +83,23 @@ def main(model, venv, num_vsteps, num_reports, player, opponent, dual_venv_kwarg
     print("* Total time: %.2f seconds" % sum(times))
     print("* Total steps: %d" % (num_vsteps * venv.num_envs))
     print("* Total resets: %d (%.2f resets/s)" % (sum(resets), sum(resets) / sum(times)))
-    print("* Average vsteps/s: %.0f (%.0f steps/s)" % (num_vsteps / sum(times), venv.num_envs * num_vsteps / sum(times)))
+    print(
+        "* Average vsteps/s: %.0f (%.0f steps/s)" % (num_vsteps / sum(times), venv.num_envs * num_vsteps / sum(times))
+    )
     print("* Average winrate: %.2f%%" % (100 * sum(winrates) / len(winrates)))
 
     with open("arena.out", "a") as f:
-        f.write("-- %s: %.0f%% | %s <> %s | episodes=%d %s\n" % (
-            datetime.strftime(datetime.now(), "%F %T"),
-            (100 * sum(winrates) / len(winrates)),
-            os.path.basename(player or ""),
-            os.path.basename(opponent or ""),
-            sum(resets),
-            " ".join(f"{k}={v}" for k, v in dual_venv_kwargs["env_kwargs"].items())
-        ))
+        f.write(
+            "-- %s: %.0f%% | %s <> %s | episodes=%d %s\n"
+            % (
+                datetime.strftime(datetime.now(), "%F %T"),
+                (100 * sum(winrates) / len(winrates)),
+                os.path.basename(player or ""),
+                os.path.basename(opponent or ""),
+                sum(resets),
+                " ".join(f"{k}={v}" for k, v in dual_venv_kwargs["env_kwargs"].items()),
+            )
+        )
 
 
 def parse_kv(text):
@@ -140,14 +148,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", metavar="MODEL", default="rng", help="rng | <MODEL>")
     parser.add_argument("--player-role", metavar="ROLE", default="auto", help="auto | attacker | defender")
-    parser.add_argument("--map", metavar="MAPNAME", default="maps/gym/ml-eval.vmap", help="run id to use (incompatible with -f)")
-    parser.add_argument("--opponent", metavar="OPPONENT", default="BattleAI", help="StupidAI | BattleAI | VIPBot | HARBot | <MODEL>")  # model may be .onnx or .pt
+    parser.add_argument(
+        "--map", metavar="MAPNAME", default="maps/gym/ml-eval.vmap", help="run id to use (incompatible with -f)"
+    )
+    parser.add_argument(
+        "--opponent", metavar="OPPONENT", default="BattleAI", help="StupidAI | BattleAI | VIPBot | HARBot | <MODEL>"
+    )  # model may be .onnx or .pt
     parser.add_argument("--rng-role", metavar="ROLE", default="defender", help="attacker | defender")
     parser.add_argument("--num-envs", metavar="INT", type=int, default=10)
     parser.add_argument("--num-vsteps", metavar="INT", type=int, default=1000)
     parser.add_argument("--num-reports", metavar="INT", type=int, default=10)
     parser.add_argument("--cpu", action="store_true", help="force CPU even if CUDA is available")
-    parser.add_argument("--envarg", action="append", type=parse_kv, metavar="KEY=VALUE", help="Env kwarg in key=value format")
+    parser.add_argument(
+        "--envarg", action="append", type=parse_kv, metavar="KEY=VALUE", help="Env kwarg in key=value format"
+    )
 
     args = parser.parse_args()
 
@@ -197,7 +211,7 @@ if __name__ == "__main__":
         node_types=VcmiEnv.node_types(),
         edge_types=VcmiEnv.filtered_edge_types(player_env_kwargs["ignored_edges"]),
         config=player_cfg["model"],
-        device=DEVICE
+        device=DEVICE,
     ).eval()
     is_player = True
 
@@ -284,7 +298,9 @@ if __name__ == "__main__":
         venv_kwargs = dict(seed=seed, env_metas=[env_meta])
     else:
         # use MMAI_BATTLEAI instead
-        assert args.opponent not in ["VIPBot", "HARBot"], f"DualVecEnv (legacy) does not support opponent={args.opponent}"  # v14 uses MMAI_BATTLEAI instead
+        assert args.opponent not in ["VIPBot", "HARBot"], (
+            f"DualVecEnv (legacy) does not support opponent={args.opponent}"
+        )  # v14 uses MMAI_BATTLEAI instead
         venv_kwargs = dual_venv_kwargs
 
     print(venv_kwargs)

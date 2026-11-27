@@ -53,7 +53,7 @@ def run_battles(conn, env_kwargs, episodes, mode, search_kwargs):
             if episode:
                 env.reset()
             while not (env.terminated or env.truncated):
-                logits, = predict("policy", [env.obs])
+                (logits,) = predict("policy", [env.obs])
                 if mode == "policy":
                     action = int(env.obs["active_action_ids"][np.argmax(logits)])
                 else:
@@ -88,8 +88,13 @@ def benchmark(predict, env_kwargs, *, mode, episodes, workers, max_batch, batch_
             parent, child = ctx.Pipe()
             worker = ctx.Process(
                 target=run_battles,
-                args=(child, dict(env_kwargs, seed=env_kwargs["seed"] + i),
-                      per_worker + (i < extra), mode, search_kwargs),
+                args=(
+                    child,
+                    dict(env_kwargs, seed=env_kwargs["seed"] + i),
+                    per_worker + (i < extra),
+                    mode,
+                    search_kwargs,
+                ),
                 daemon=True,
             )
             with child:
@@ -146,8 +151,10 @@ def main():
     args = parser.parse_args()
     if not (1 <= args.workers <= args.episodes and min(args.budget, args.max_batch, args.torch_threads) > 0):
         parser.error("require 1 <= workers <= episodes and positive budget, max-batch, and torch-threads")
-    if args.seed <= 0 or args.env_index < 0 or not all(
-        np.isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.q_scale)
+    if (
+        args.seed <= 0
+        or args.env_index < 0
+        or not all(np.isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.q_scale))
     ):
         parser.error("require a positive seed, nonnegative env-index, and finite nonnegative batch wait and scales")
     if (args.opponent == "MMAI_MODEL") != bool(args.opponent_model):
@@ -165,20 +172,33 @@ def main():
         if args.env_index:
             parser.error("--env-index requires train.env_metas in the config")
         env_kwargs = dict(train["env"]["kwargs"])
-    env_kwargs.update(seed=args.seed, opponent=args.opponent, opponent_model=args.opponent_model,
-                      vcmi_stats_mode="disabled", render_each_step=False)
+    env_kwargs.update(
+        seed=args.seed,
+        opponent=args.opponent,
+        opponent_model=args.opponent_model,
+        vcmi_stats_mode="disabled",
+        render_each_step=False,
+    )
     if args.map:
         env_kwargs["mapname"] = args.map
 
     model = load_model(config["model"], env_kwargs["ignored_edges"], args.device, args.weights)
     predict = GNNInference(model, args.device)
-    search_kwargs = dict(budget=args.budget, discount=train["gamma"],
-                         gumbel_scale=args.gumbel_scale, q_scale=args.q_scale)
+    search_kwargs = dict(
+        budget=args.budget, discount=train["gamma"], gumbel_scale=args.gumbel_scale, q_scale=args.q_scale
+    )
     modes = ("policy", "topk", "gumbel") if args.mode == "compare" else (args.mode,)
     for mode in modes:
-        result = benchmark(predict, env_kwargs, mode=mode, episodes=args.episodes, workers=args.workers,
-                           max_batch=args.max_batch, batch_wait=args.batch_wait_ms / 1000,
-                           search_kwargs=search_kwargs)
+        result = benchmark(
+            predict,
+            env_kwargs,
+            mode=mode,
+            episodes=args.episodes,
+            workers=args.workers,
+            max_batch=args.max_batch,
+            batch_wait=args.batch_wait_ms / 1000,
+            search_kwargs=search_kwargs,
+        )
         print(json.dumps(result, sort_keys=True), flush=True)
 
 

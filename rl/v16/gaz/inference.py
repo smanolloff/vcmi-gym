@@ -39,6 +39,7 @@ class GNNInference:
 
     def __call__(self, kind, observations):
         import torch
+
         from rl.v15.gnn_model import add_action_active_local_ids
 
         with torch.inference_mode():
@@ -100,7 +101,7 @@ def serve_inference(workers, predict, *, max_batch, batch_wait, kinds=("policy",
             observations = [obs for _, items in group for obs in items]
             results = []
             for i in range(0, len(observations), max_batch):
-                batch = observations[i:i + max_batch]
+                batch = observations[i : i + max_batch]
                 start = perf_counter()
                 output = predict(kind, batch)
                 stats[kind].seconds += perf_counter() - start

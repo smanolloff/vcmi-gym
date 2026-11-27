@@ -46,7 +46,7 @@ def main():
         "kwargs": {
             "mapname": "gym/ml-mini.vmap",
             "role": "defender",
-        }
+        },
     }
 
     print(env_meta_dict)
@@ -76,9 +76,12 @@ def main():
                 percentage = (vsteps / total_vsteps) * 100
                 print("\r%d%%..." % percentage, end="", flush=True)
 
-                if vsteps % (update_every*report_every) == 0:
+                if vsteps % (update_every * report_every) == 0:
                     s = time.time() - t0
-                    print(" steps/s: %-6.0f vsteps/s: %-6.0f resets/s: %-6.2f" % (tmpvsteps*NUM_ENVS/s, tmpvsteps/s, tmpresets/s))
+                    print(
+                        " steps/s: %-6.0f vsteps/s: %-6.0f resets/s: %-6.2f"
+                        % (tmpvsteps * NUM_ENVS / s, tmpvsteps / s, tmpresets / s)
+                    )
                     tmpvsteps = 0
                     tmpresets = 0
                     t0 = time.time()
@@ -88,10 +91,13 @@ def main():
 
         s = time.time() - tstart
         print("")
-        print("Average: steps/s: %-6.0f vsteps/s: %-6.0f resets/s: %-6.2f" % (vsteps*NUM_ENVS/s, vsteps/s, resets/s))
+        print(
+            "Average: steps/s: %-6.0f vsteps/s: %-6.0f resets/s: %-6.2f"
+            % (vsteps * NUM_ENVS / s, vsteps / s, resets / s)
+        )
         print("")
         print("* Total time: %.2f seconds" % s)
-        print("* Total steps: %d" % (vsteps*NUM_ENVS))
+        print("* Total steps: %d" % (vsteps * NUM_ENVS))
         print("* Total vsteps: %d" % vsteps)
         print("* Total resets: %d" % resets)
         print("* Total envs: %d" % NUM_ENVS)

@@ -1,8 +1,8 @@
 """Generate two-sided VCMI games with frozen, centrally batched inference."""
 
-from dataclasses import asdict, dataclass
 import multiprocessing as mp
 import os
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -31,8 +31,7 @@ class ActorStats:
 
 
 def label_game(trajectory, winner):
-    return [Sample(obs, player, policy, outcome_value(winner, player))
-            for obs, player, policy in trajectory]
+    return [Sample(obs, player, policy, outcome_value(winner, player)) for obs, player, policy in trajectory]
 
 
 def play_games(conn, env_kwargs, indices, config, max_moves, mode):
@@ -46,7 +45,7 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
 
     def request(kind, obs):
         conn.send((kind, [obs]))
-        answer, = conn.recv()
+        (answer,) = conn.recv()
         return answer
 
     def evaluate(obs):
@@ -113,8 +112,9 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
     os._exit(0)
 
 
-def collect_games(predict, env_kwargs, config, *, games, workers, max_batch, batch_wait,
-                  max_moves, mode="selfplay", on_game=None):
+def collect_games(
+    predict, env_kwargs, config, *, games, workers, max_batch, batch_wait, max_moves, mode="selfplay", on_game=None
+):
     assert 1 <= workers <= games, (workers, games)
     ctx = mp.get_context("spawn")
     actors = {}
@@ -123,17 +123,27 @@ def collect_games(predict, env_kwargs, config, *, games, workers, max_batch, bat
             parent, child = ctx.Pipe()
             worker = ctx.Process(
                 target=play_games,
-                args=(child, dict(env_kwargs, seed=env_kwargs["seed"] + i),
-                      range(i, games, workers), config, max_moves, mode),
+                args=(
+                    child,
+                    dict(env_kwargs, seed=env_kwargs["seed"] + i),
+                    range(i, games, workers),
+                    config,
+                    max_moves,
+                    mode,
+                ),
                 daemon=True,
             )
             with child:
                 worker.start()
             actors[parent] = worker
-        kinds = {"selfplay": ("policy_value",), "policy": ("policy", "baseline"),
-                 "search": ("policy_value", "baseline")}[mode]
-        summaries, inference = serve_inference(actors, predict, max_batch=max_batch, batch_wait=batch_wait,
-                                               kinds=kinds, on_game=on_game)
+        kinds = {
+            "selfplay": ("policy_value",),
+            "policy": ("policy", "baseline"),
+            "search": ("policy_value", "baseline"),
+        }[mode]
+        summaries, inference = serve_inference(
+            actors, predict, max_batch=max_batch, batch_wait=batch_wait, kinds=kinds, on_game=on_game
+        )
         for worker in actors.values():
             worker.join()
             assert worker.exitcode == 0, (worker.pid, worker.exitcode)

@@ -1,0 +1,6 @@
+If:
+  PathMatch: 'vcmi/.*'
+Index:
+  Background: Skip
+Diagnostics:
+  Suppress: '*'

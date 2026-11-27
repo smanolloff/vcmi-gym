@@ -50,8 +50,14 @@ def make_node(decision, evaluate):
     logits = np.asarray(logits, dtype=np.float64)
     assert logits.shape == action_ids.shape and np.isfinite(logits).all(), (logits, action_ids)
     assert -1 <= value <= 1, value
-    return Node(decision.player, action_ids.copy(), logits, float(value),
-                np.zeros(logits.size, dtype=np.int64), np.zeros(logits.size))
+    return Node(
+        decision.player,
+        action_ids.copy(),
+        logits,
+        float(value),
+        np.zeros(logits.size, dtype=np.int64),
+        np.zeros(logits.size),
+    )
 
 
 def improved_logits(node, config):
@@ -113,7 +119,8 @@ def simulate(session, decision, node, slot, evaluate, outcome, config):
 
 
 def tree_search(session, evaluate, outcome, rng, config):
-    """Search and rewind without committing a move.
+    """
+    Search and rewind without committing a move.
 
     `evaluate(obs)` returns legal logits and a value for the acting player.
     `outcome(decision, depth)` returns None while playable, -1 for draw, or the
@@ -153,7 +160,7 @@ def tree_search(session, evaluate, outcome, rng, config):
                     run(slot)
             scores = improved_logits(root, config) + noise
             order = np.argsort(-scores[candidates], kind="stable")
-            candidates = candidates[order[:(len(candidates) + 1) // 2]]
+            candidates = candidates[order[: (len(candidates) + 1) // 2]]
         winner = int(candidates[0])
         while remaining:
             run(winner)

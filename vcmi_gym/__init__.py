@@ -26,12 +26,7 @@ def register_envs():
         env_id = f"VCMI-v{v}"
         entry_point = f"vcmi_gym:VcmiEnv_v{v}"
         if env_id not in registry:
-            gymnasium.register(
-                id=env_id,
-                entry_point=entry_point,
-                disable_env_checker=True,
-                order_enforce=False
-            )
+            gymnasium.register(id=env_id, entry_point=entry_point, disable_env_checker=True, order_enforce=False)
 
 
 all = [

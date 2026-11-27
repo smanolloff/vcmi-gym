@@ -55,8 +55,7 @@ class SearchTest(unittest.TestCase):
             self.assertFalse(env.speculating)
             return [4]
 
-        result = search(env, [0.3, 0.2, 0.1, 0], values, self.rng,
-                        budget=3, discount=0.5, gumbel_scale=0)
+        result = search(env, [0.3, 0.2, 0.1, 0], values, self.rng, budget=3, discount=0.5, gumbel_scale=0)
         self.assertEqual(env.actions, [101, 20, 99])
         self.assertEqual(env.length, 0)
         self.assertFalse(env.ended)

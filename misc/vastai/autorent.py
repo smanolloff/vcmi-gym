@@ -1,15 +1,16 @@
+import argparse
 import logging
+import os
+import re
 import signal
 import sqlite3
 import sys
 import time
-import os
-import re
-import requests
-import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List
+
+import requests
 
 # Exit after this amount of gold instances are rented (0=no limit)
 GOLD_TARGET = 0
@@ -85,7 +86,7 @@ def vastai_search(blacklist: List[int]):
         "cpu_ram": {"gte": 55000.0},
         "dph_total": {"lte": DPH},
         "rentable": {"eq": True},
-        "duration": {"gte": 48*3600}  # > 2 days (or it may expire before I even notice it)
+        "duration": {"gte": 48 * 3600},  # > 2 days (or it may expire before I even notice it)
     }
 
     if blacklist:
@@ -101,10 +102,7 @@ def vastai_search(blacklist: List[int]):
     assert response.status_code == 200, f"{response.status_code} {response.text}"
     data = response.json()
 
-    return [
-        offer for offer in data["offers"]
-        if not BADCPU_PATTERN.search(offer["cpu_name"] or "")
-    ]
+    return [offer for offer in data["offers"] if not BADCPU_PATTERN.search(offer["cpu_name"] or "")]
 
 
 def vastai_get(instance_id):
@@ -141,7 +139,7 @@ def vastai_rent(offer_id: int) -> int | None:
         env=VASTAI_ENV,
         disk=8,  # NOTE: must correspond to `allocated_storage` in vastai_search()
         template_hash_id="f91f9054cb251242e271540b5703012b",  # "PyTorch (vcmi-gym) - 12.8"
-        label="autorent"
+        label="autorent",
     )
 
     logging.debug(f"Request body: {body}")
@@ -364,7 +362,7 @@ def db_audit_log(conn: sqlite3.Connection, message: str) -> None:
         INSERT INTO audit_logs (message, created_at)
         VALUES (?, CURRENT_TIMESTAMP)
         """,
-        (message,)
+        (message,),
     )
     conn.commit()
 
@@ -490,7 +488,9 @@ def main_loop() -> None:
                     ntfy_balance(credit)
 
                 if credit < 10 + 10 * n_instances:
-                    logging.info(f"Sleeping 600 seconds due to low balance (credit=${credit:.2f} n_instances={n_instances})")
+                    logging.info(
+                        f"Sleeping 600 seconds due to low balance (credit=${credit:.2f} n_instances={n_instances})"
+                    )
                     time.sleep(600)
                     continue
 
@@ -516,13 +516,13 @@ if __name__ == "__main__":
     # autorent instances as usually cheap => allow slower (27)
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('-D', "--dph", type=float, default=DPH)
-    parser.add_argument('-r', "--rollout", type=int, default=27)
-    parser.add_argument('-u', "--update", action="store_true")
-    parser.add_argument('autoruns', nargs=argparse.REMAINDER, help="auto-run IDs (space-separated)")
+    parser.add_argument("-D", "--dph", type=float, default=DPH)
+    parser.add_argument("-r", "--rollout", type=int, default=27)
+    parser.add_argument("-u", "--update", action="store_true")
+    parser.add_argument("autoruns", nargs=argparse.REMAINDER, help="auto-run IDs (space-separated)")
     args = parser.parse_args()
 
-    assert all(re.match(r'^[a-z]{8}$', a) for a in args.autoruns)
+    assert all(re.match(r"^[a-z]{8}$", a) for a in args.autoruns)
 
     VASTAI_ENV["VASTAI_INIT_UPDATE"] = str(int(args.update))
     VASTAI_ENV["VASTAI_INIT_CHECK_ARGS"] = f"-t -i90 -r{args.rollout} -n5"

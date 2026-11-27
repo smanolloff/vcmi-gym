@@ -71,7 +71,9 @@ class BattleSession:
             self._controllers[player].restore(saved)
 
     def _rewind(self, checkpoint: SearchCheckpoint, *, finish: bool) -> BattleDecision:
-        assert self._search is not None and checkpoint.session is self._search, "Checkpoint is not from the active search"
+        assert self._search is not None and checkpoint.session is self._search, (
+            "Checkpoint is not from the active search"
+        )
         self._restore_controllers(checkpoint)
         decision = self._connector.restore_battle(checkpoint.engine, finish=finish)
         if finish:

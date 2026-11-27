@@ -1,10 +1,10 @@
 """Train a v16 GNN with two-sided Gumbel AlphaZero self-play."""
 
 import argparse
+import json
 from collections import deque
 from copy import deepcopy
 from dataclasses import replace
-import json
 from pathlib import Path
 from time import perf_counter
 
@@ -63,8 +63,7 @@ def train(args):
 
     config = SearchConfig(args.simulations, args.root_actions, args.depth, args.gumbel_scale)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    batch_kwargs = dict(max_batch=args.inference_batch, batch_wait=args.batch_wait_ms / 1000,
-                        max_moves=args.max_moves)
+    batch_kwargs = dict(max_batch=args.inference_batch, batch_wait=args.batch_wait_ms / 1000, max_moves=args.max_moves)
 
     def arena_predict(kind, observations):
         return baseline("policy", observations) if kind == "baseline" else inference(kind, observations)
@@ -72,21 +71,38 @@ def train(args):
     for iteration in range(start_iteration + 1, start_iteration + args.iterations + 1):
         start = perf_counter()
         actor_args = dict(env_kwargs, seed=args.seed + (iteration - 1) * args.workers)
-        collection = collect_games(inference, actor_args, config, mode="selfplay", on_game=replay.extend,
-                                   games=args.games, workers=args.workers, **batch_kwargs)
+        collection = collect_games(
+            inference,
+            actor_args,
+            config,
+            mode="selfplay",
+            on_game=replay.extend,
+            games=args.games,
+            workers=args.workers,
+            **batch_kwargs,
+        )
         collection["seconds"] = perf_counter() - start
         update = learn(model, inference, optimizer, replay, rng, updates=args.updates, batch_size=args.train_batch)
         state = model.state_dict()
         atomic_save(state, args.output_dir / "latest.pt")
-        atomic_save(dict(iteration=iteration, model=state, optimizer=optimizer.state_dict(),
-                         rng=rng.bit_generator.state), args.output_dir / "trainer.pt")
+        atomic_save(
+            dict(iteration=iteration, model=state, optimizer=optimizer.state_dict(), rng=rng.bit_generator.state),
+            args.output_dir / "trainer.pt",
+        )
         metrics = dict(iteration=iteration, selfplay=collection, learner=update, replay_size=len(replay))
         if baseline is not None:
             eval_args = dict(env_kwargs, seed=args.seed + 1_000_000)
             eval_config = replace(config, gumbel_scale=0.0)
             metrics["arena"] = {
-                mode: collect_games(arena_predict, eval_args, eval_config, mode=mode,
-                                    games=args.eval_games, workers=min(args.workers, args.eval_games), **batch_kwargs)
+                mode: collect_games(
+                    arena_predict,
+                    eval_args,
+                    eval_config,
+                    mode=mode,
+                    games=args.eval_games,
+                    workers=min(args.workers, args.eval_games),
+                    **batch_kwargs,
+                )
                 for mode in ("policy", "search")
             }
         print(json.dumps(metrics, sort_keys=True), flush=True)
@@ -120,13 +136,27 @@ def main():
     parser.add_argument("--map", help="override the configured map")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
-    positive = (args.iterations, args.workers, args.simulations, args.root_actions, args.depth, args.updates,
-                args.train_batch, args.replay_size, args.inference_batch, args.torch_threads, args.seed)
+    positive = (
+        args.iterations,
+        args.workers,
+        args.simulations,
+        args.root_actions,
+        args.depth,
+        args.updates,
+        args.train_batch,
+        args.replay_size,
+        args.inference_batch,
+        args.torch_threads,
+        args.seed,
+    )
     if min(positive) < 1 or args.games < args.workers:
         parser.error("counts and seed must be positive, with games >= workers")
     if min(args.max_moves, args.eval_games, args.env_index) < 0 or args.eval_games % 2:
         parser.error("max-moves and env-index must be nonnegative, and eval-games must be nonnegative and even")
-    if not all(np.isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.learning_rate)) or not args.learning_rate:
+    if (
+        not all(np.isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.learning_rate))
+        or not args.learning_rate
+    ):
         parser.error("require finite nonnegative batch wait and Gumbel scale, and positive learning rate")
     train(args)
 

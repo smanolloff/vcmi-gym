@@ -529,7 +529,7 @@ If you want to test the env by playing manually, a convenient helper is provided
 ```python
 from vcmi_gym import VcmiEnv_v3 as VcmiEnv, HexAction, TestHelper
 
-env = VcmiEnv("gym/A1.vmap");
+env = VcmiEnv("gym/A1.vmap")
 h = TestHelper(env)
 
 h.move(5, 3)

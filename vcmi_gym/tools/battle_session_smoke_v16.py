@@ -44,7 +44,12 @@ def play_to_terminal(session, policies):
 def run(mapname):
     policies = {0: Policy(10), 1: Policy(20)}
     session = BattleSession(
-        controllers=policies, mapname=mapname, seed=1, vcmi_timeout=8, boot_timeout=12, user_timeout=20,
+        controllers=policies,
+        mapname=mapname,
+        seed=1,
+        vcmi_timeout=8,
+        boot_timeout=12,
+        user_timeout=20,
     )
     initial = session.reset()
     rendered = session.render()

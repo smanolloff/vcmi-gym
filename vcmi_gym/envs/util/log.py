@@ -15,10 +15,11 @@
 # =============================================================================
 
 import logging
-import numpy as np
-import threading
-import string
 import random
+import string
+import threading
+
+import numpy as np
 
 
 class CustomFormatter(logging.Formatter):
@@ -32,7 +33,7 @@ def get_logger(name, level):
     # Add a random string to logger name to prevent issues when
     # multiple envs open use the same logger name
     chars = string.ascii_letters + string.digits
-    random_string = ''.join(random.choice(chars) for _ in range(8))
+    random_string = "".join(random.choice(chars) for _ in range(8))
 
     logger = logging.getLogger("%s/%s" % (random_string, name.split(".")[-1]))
     logger.setLevel(getattr(logging, level))

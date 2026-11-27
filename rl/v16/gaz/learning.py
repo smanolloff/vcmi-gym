@@ -11,9 +11,7 @@ from .inference import graph_batch, policy_value
 
 def policy_loss(logits, graph_index, weights, graph_count):
     """Mean cross-entropy with a separate log-softmax for each graph."""
-    maxima = logits.new_full((graph_count,), -torch.inf).scatter_reduce_(
-        0, graph_index, logits.detach(), reduce="amax"
-    )
+    maxima = logits.new_full((graph_count,), -torch.inf).scatter_reduce_(0, graph_index, logits.detach(), reduce="amax")
     centered = logits - maxima[graph_index]
     log_norm = logits.new_zeros(graph_count).scatter_add_(0, graph_index, centered.exp()).log()
     return -(weights * (centered - log_norm[graph_index])).sum() / graph_count

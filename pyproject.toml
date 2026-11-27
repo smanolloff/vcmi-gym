@@ -14,7 +14,7 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where   = ["src"]
 include = ["vcmi-gym*"]
-exclude = ["/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
+exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
 
 # [tool.setuptools.package-data]
 # vcmi-gym = [
@@ -26,8 +26,20 @@ exclude = ["/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
 # =============================================
 
 [tool.ruff]
-line-length = 88
-extend-exclude = ["/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
+line-length = 120
+extend-exclude = [
+    "data",
+    "export",
+    "notes",
+    "tmp",
+    "vcmi",
+    "wandb",
+
+    "vcmi_gym/envs/v15",
+    "vcmi_gym/connectors/v15",
+    "vcmi_gym/connectors/pybind11",
+    "rl/v15",
+]
 
 [tool.ruff.lint]
 select = [
@@ -75,7 +87,12 @@ reportImplicitStringConcatenation = false  # Long messages can wrap as adjacent 
 # Rule of thumb: Keep generated, large, or irrelevant directories in exclude.
 # Add only imported third-party/generated paths to ignore when diagnostics leak through.
 exclude = [".venv", "/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
-ignore = [".venv", "/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
+ignore = [
+    ".venv",
+    "vcmi_gym/envs/v15",
+    "vcmi_gym/connectors/v15",
+    "rl/v15",
+]
 
 # executionEnvironments = [
 #     # Calling private methods from tests is still a bad idea, but is sometimes necessary

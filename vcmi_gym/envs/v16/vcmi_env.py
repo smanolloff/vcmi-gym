@@ -14,23 +14,16 @@
 # limitations under the License.
 # =============================================================================
 
-import numpy as np
-import gymnasium as gym
 import os
 import random
-from typing import Optional, NamedTuple
+from typing import NamedTuple, Optional
+
+import gymnasium as gym
+import numpy as np
 
 from ..util import log
 from .decode import make_node_namedtuple_class
-
-from .pyconnector import (
-    PyConnector,
-    MAX_ROUNDS,
-    NODE_TYPES,
-    EDGE_TYPES,
-    COMBAT_RESULTS,
-    ACTION_TYPES
-)
+from .pyconnector import ACTION_TYPES, COMBAT_RESULTS, EDGE_TYPES, MAX_ROUNDS, NODE_TYPES, PyConnector
 
 TRACE = os.getenv("VCMIGYM_DEBUG", "0") == "1"
 
@@ -102,10 +95,10 @@ class RewardConfig(NamedTuple):
     # (i.e. even if net_value_lost=500‰, net_dmg_received=500‰ + some acc value)
     #   totals to 1500‰ * reward_term_mult = 15
     # => cap our prog to 15 as well
-    prog_base: float        # a
-    prog_trigger: int       # b
-    prog_exponent: float    # c
-    prog_limit: int         # d
+    prog_base: float  # a
+    prog_trigger: int  # b
+    prog_exponent: float  # c
+    prog_limit: int  # d
 
 
 class RewardValues(NamedTuple):
@@ -179,26 +172,37 @@ class VcmiEnv(gym.Env):
         for k in ignored_edge_tuple_keys:
             assert k in EDGE_TYPES.keys(), k
 
-        return {
-            tuple(k): v for k, v in EDGE_TYPES.items()
-            if k not in ignored_edge_tuple_keys
-        }
+        return {tuple(k): v for k, v in EDGE_TYPES.items() if k not in ignored_edge_tuple_keys}
 
     @staticmethod
     def filtered_observation_space(ignored_edges):
-        return gym.spaces.Dict({
-            "nodes": gym.spaces.Dict({
-                name: AttrsSpace(attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32))
-                for name, typeinfo in VcmiEnv.node_types().items()
-            }),
-            "edges": gym.spaces.Dict({
-                name: gym.spaces.Dict({
-                    "index": EdgeIndexSpace(num_nodes=5),
-                    "attrs": AttrsSpace(attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32))
-                })
-                for name, typeinfo in VcmiEnv.filtered_edge_types(ignored_edges).items()
-            })
-        })
+        return gym.spaces.Dict(
+            {
+                "nodes": gym.spaces.Dict(
+                    {
+                        name: AttrsSpace(
+                            attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32)
+                        )
+                        for name, typeinfo in VcmiEnv.node_types().items()
+                    }
+                ),
+                "edges": gym.spaces.Dict(
+                    {
+                        name: gym.spaces.Dict(
+                            {
+                                "index": EdgeIndexSpace(num_nodes=5),
+                                "attrs": AttrsSpace(
+                                    attrs_space=gym.spaces.Box(
+                                        low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32
+                                    )
+                                ),
+                            }
+                        )
+                        for name, typeinfo in VcmiEnv.filtered_edge_types(ignored_edges).items()
+                    }
+                ),
+            }
+        )
 
     def __init__(
         self,
@@ -250,30 +254,26 @@ class VcmiEnv(gym.Env):
         allow_retreat: bool = False,
         reward_err_exclusive: float = -10,
         # Applied on every step:
-        reward_step_fixed: float = -1,          # reward = value
+        reward_step_fixed: float = -1,  # reward = value
         reward_term_fixed: float = 1,
-
         # These require BATTLE_ROUND in obs (to add in future env version)
         # See RewardConfig for more info
         reward_prog_base: float = 0.1,
         reward_prog_trigger: int = 9,
         reward_prog_exponent: float = 2,
         reward_prog_limit: float = 15,
-
         reward_dmg_mult: float = 1,
         reward_term_mult: float = 1,
         reward_relval_mult: float = 1,
-
         ignored_edges: list[tuple[str, str, str]] = [],
-
         # If this is a secondary env in a dual-env scenario,
         # the "main" env is to be provided here.
-        main_env: Optional["VcmiEnv"] = None
+        main_env: Optional["VcmiEnv"] = None,
     ):
         """
         In a dual-env setup, env.connect() must be called manually for each env after init.
-        Example:
 
+        Example:
             def env1_loop(env0, cond):
                 env1 = VcmiEnv(opponent="OTHER_ENV", other_env=env0)
                 env1.connect()
@@ -292,7 +292,6 @@ class VcmiEnv(gym.Env):
                 obs, rew, term, trunc, info = env0.step(env0.random_action())
                 # ...
         """
-
         assert vcmi_loglevel_global in self.__class__.VCMI_LOGLEVELS, vcmi_loglevel_global
         assert vcmi_loglevel_ai in self.__class__.VCMI_LOGLEVELS, vcmi_loglevel_ai
         assert role in self.__class__.ROLES, role
@@ -473,7 +472,9 @@ class VcmiEnv(gym.Env):
         self._update_vars_after_step(action, obs, rew, term, trunc, rewvals)
         self._maybe_render()
 
-        info = self.__class__.build_info(obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total)
+        info = self.__class__.build_info(
+            obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total
+        )
 
         return obs, rew, term, trunc, info
 
@@ -481,8 +482,16 @@ class VcmiEnv(gym.Env):
         """Save the current decision and start a search session if none is active."""
         engine = self.connector.checkpoint()
         fields = (
-            "last_action", "steps_this_episode", "reward", "reward_total", "rewvals",
-            "rewvals_total", "reward_clip_abs_total", "reward_clip_abs_max", "terminated", "truncated",
+            "last_action",
+            "steps_this_episode",
+            "reward",
+            "reward_total",
+            "rewvals",
+            "rewvals_total",
+            "reward_clip_abs_total",
+            "reward_clip_abs_max",
+            "terminated",
+            "truncated",
         )
         return BattleCheckpoint(engine, {field: getattr(self, field) for field in fields})
 
@@ -510,10 +519,7 @@ class VcmiEnv(gym.Env):
         if self.render_each_step:
             print(self.render())
 
-        info = {
-            "side": self.side,
-            "round": Global.decode_one(obs["nodes"]["Global"][0]).BATTLE_ROUND
-        }
+        info = {"side": self.side, "round": Global.decode_one(obs["nodes"]["Global"][0]).BATTLE_ROUND}
 
         return obs, info
 
@@ -521,9 +527,7 @@ class VcmiEnv(gym.Env):
     def render(self):
         if self.render_mode == "ansi":
             return (
-                "%s\n"
-                "Step:          %-5s\n"
-                "Reward:        %-5s (total: %s)\n"
+                "%s\nStep:          %-5s\nReward:        %-5s (total: %s)\n"
                 # "Net value (%%): %-5s (total: %s)"
             ) % (
                 self.connector.render(),
@@ -574,10 +578,7 @@ class VcmiEnv(gym.Env):
         self.close()
 
     def filter_obs(self, obs):
-        return dict(obs, edges={
-            k: v for k, v in obs["edges"].items()
-            if k not in self.ignored_edges
-        })
+        return dict(obs, edges={k: v for k, v in obs["edges"].items() if k not in self.ignored_edges})
 
     def decode(self):
         return self.__class__.decode_obs(self.obs)
@@ -659,11 +660,7 @@ class VcmiEnv(gym.Env):
 
         # Performance optimization
         if not (term or trunc):
-            return dict(
-                side=side,
-                round=gnode.BATTLE_ROUND,
-                step=steps_this_episode
-            )
+            return dict(side=side, round=gnode.BATTLE_ROUND, step=steps_this_episode)
 
         pnodes = Player.decode_many(obs["nodes"]["Player"])
 
@@ -721,7 +718,7 @@ class VcmiEnv(gym.Env):
         c = cfg.prog_exponent
         d = cfg.prog_limit
         x = gnode.BATTLE_ROUND
-        prog = -min(a*(max(b, int(x)) - b)**c, d)
+        prog = -min(a * (max(b, int(x)) - b) ** c, d)
 
         done = term or trunc
 
