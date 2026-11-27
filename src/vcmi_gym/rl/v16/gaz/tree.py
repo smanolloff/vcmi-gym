@@ -1,14 +1,70 @@
 """Gumbel AlphaZero search over deterministic, rewindable battle decisions."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, SupportsFloat, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
-from .search import softmax
+from .search import GumbelRNG, softmax
+
+if TYPE_CHECKING:
+    from ..gnn_model import Observation
+
+type Evaluate = Callable[[Observation], tuple[NDArray[np.float32] | NDArray[np.float64], SupportsFloat]]
+
+
+class Decision(Protocol):
+    """The information search needs from each published decision."""
+
+    @property
+    def id(self) -> int:
+        """Return the ID required to apply an action."""
+        ...
+
+    @property
+    def player(self) -> int | None:
+        """Return the acting player, if the battle is still in progress."""
+        ...
+
+    @property
+    def observation(self) -> Observation:
+        """Return the graph for this decision."""
+        ...
+
+
+class TreeSession[DecisionT: Decision, Checkpoint](Protocol):
+    """A battle that can be rewound while exploring hypothetical moves."""
+
+    @property
+    def decision(self) -> DecisionT:
+        """Return the currently published decision."""
+        ...
+
+    def step(self, decision_id: int, action: int, /) -> DecisionT:
+        """Apply an action to the current decision."""
+        ...
+
+    def checkpoint(self) -> Checkpoint:
+        """Save the root decision before exploring."""
+        ...
+
+    def restore(self, checkpoint: Checkpoint, /) -> DecisionT:
+        """Rewind and return the newly published decision."""
+        ...
+
+    def end_search(self, checkpoint: Checkpoint, /) -> object:
+        """Rewind to the real battle and release the checkpoint."""
+        ...
 
 
 @dataclass(frozen=True)
 class SearchConfig:
+    """Simulation budget, depth limit, and policy-improvement scales."""
+
     simulations: int = 16
     max_considered_actions: int = 8
     max_depth: int = 8
@@ -19,48 +75,56 @@ class SearchConfig:
 
 @dataclass
 class Node:
+    """An evaluated decision and statistics for its outgoing actions."""
+
     player: int
-    action_ids: np.ndarray
-    logits: np.ndarray
+    action_ids: NDArray[np.int64]
+    logits: NDArray[np.float64]
     value: float
-    visits: np.ndarray
-    value_sums: np.ndarray
-    children: dict = field(default_factory=dict)
+    visits: NDArray[np.int64]
+    value_sums: NDArray[np.float64]
+    children: dict[int, Node] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class TreeResult:
+    """The selected root action, policy target, and search statistics."""
+
     action: int
-    action_ids: np.ndarray
-    action_weights: np.ndarray
-    root_visits: np.ndarray
+    action_ids: NDArray[np.int64]
+    action_weights: NDArray[np.float64]
+    root_visits: NDArray[np.int64]
     depth_reached: int
 
 
-def outcome_value(winner, player):
+def outcome_value(winner: int, player: int) -> float:
     """`winner` is 0 or 1, or -1 for a draw."""
     assert winner in (-1, 0, 1) and player in (0, 1), (winner, player)
     return 0.0 if winner == -1 else (1.0 if winner == player else -1.0)
 
 
-def make_node(decision, evaluate):
-    action_ids = decision.observation["active_action_ids"]
-    assert decision.player in (0, 1) and action_ids.size, (decision.player, action_ids)
-    logits, value = evaluate(decision.observation)
-    logits = np.asarray(logits, dtype=np.float64)
+def make_node(decision: Decision, evaluate: Evaluate) -> Node:
+    """Evaluate a playable decision and allocate its edge statistics."""
+    action_ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
+    player = decision.player
+    assert player is not None and player in (0, 1) and action_ids.size, (player, action_ids)
+    raw_logits, raw_value = evaluate(decision.observation)
+    logits = np.asarray(raw_logits, dtype=np.float64)
+    value = float(raw_value)
     assert logits.shape == action_ids.shape and np.isfinite(logits).all(), (logits, action_ids)
     assert -1 <= value <= 1, value
     return Node(
-        decision.player,
+        player,
         action_ids.copy(),
         logits,
-        float(value),
+        value,
         np.zeros(logits.size, dtype=np.int64),
         np.zeros(logits.size),
     )
 
 
-def improved_logits(node, config):
+def improved_logits(node: Node, config: SearchConfig) -> NDArray[np.float64]:
+    """Add a visit-scaled completed-Q bonus to the prior policy."""
     visited = node.visits > 0
     if not visited.any():
         return node.logits
@@ -77,14 +141,24 @@ def improved_logits(node, config):
     return node.logits + scale * (completed - completed.min()) / span
 
 
-def interior_action(node, config):
+def interior_action(node: Node, config: SearchConfig) -> int:
+    """Select the edge furthest below its improved policy allocation."""
     # Deterministic allocation toward the improved policy, without interior noise.
     residual = softmax(improved_logits(node, config)) - node.visits / (1 + node.visits.sum())
     return int(np.argmax(residual))
 
 
-def simulate(session, decision, node, slot, evaluate, outcome, config):
-    path = []
+def simulate[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    decision: DecisionT,
+    node: Node,
+    slot: int,
+    evaluate: Evaluate,
+    outcome: Callable[[DecisionT, int], int | None],
+    config: SearchConfig,
+) -> int:
+    """Explore one path and back up its value from each acting player's perspective."""
+    path: list[tuple[Node, int]] = []
     while True:
         path.append((node, slot))
         decision = session.step(decision.id, int(node.action_ids[slot]))
@@ -101,7 +175,7 @@ def simulate(session, decision, node, slot, evaluate, outcome, config):
             value, player = child.value, child.player
             break
         assert child.player == decision.player and np.array_equal(
-            child.action_ids, decision.observation["active_action_ids"]
+            child.action_ids, cast(NDArray[np.int64], decision.observation["active_action_ids"])
         ), "Replaying the tree path changed the player or legal actions"
         if len(path) == config.max_depth:
             value, player = child.value, child.player
@@ -118,7 +192,13 @@ def simulate(session, decision, node, slot, evaluate, outcome, config):
     return len(path)
 
 
-def tree_search(session, evaluate, outcome, rng, config):
+def tree_search[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    evaluate: Evaluate | None,
+    outcome: Callable[[DecisionT, int], int | None],
+    rng: GumbelRNG | None,
+    config: SearchConfig,
+) -> TreeResult:
     """
     Search and rewind without committing a move.
 
@@ -128,21 +208,26 @@ def tree_search(session, evaluate, outcome, rng, config):
     """
     decision = session.decision
     assert outcome(decision, 0) is None, "Cannot search a completed battle"
-    ids = decision.observation["active_action_ids"]
+    ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
     assert ids.size, "Playable decision has no legal actions"
     assert min(config.simulations, config.max_considered_actions, config.max_depth) > 0, config
     if ids.size == 1:
-        return TreeResult(int(ids[0]), ids.copy(), np.ones(1), np.zeros(1, dtype=np.int64), 0)
+        return TreeResult(ids.item(0), ids.copy(), np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.int64), 0)
 
+    assert evaluate is not None, "Search with multiple legal actions requires a policy and value evaluator"
     root = make_node(decision, evaluate)
-    noise = config.gumbel_scale * rng.gumbel(size=ids.size) if config.gumbel_scale else np.zeros(ids.size)
+    if config.gumbel_scale:
+        assert rng is not None, "Gumbel noise requires a random number generator"
+        noise = config.gumbel_scale * rng.gumbel(size=ids.size)
+    else:
+        noise = np.zeros(ids.size)
     k = min(config.max_considered_actions, config.simulations, ids.size)
     candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
     checkpoint = session.checkpoint()
     remaining = config.simulations
     depth_reached = 0
 
-    def run(slot):
+    def run(slot: int | np.intp) -> None:
         nonlocal depth_reached, remaining
         current = decision if remaining == config.simulations else session.restore(checkpoint)
         depth = simulate(session, current, root, int(slot), evaluate, outcome, config)
@@ -156,16 +241,16 @@ def tree_search(session, evaluate, outcome, rng, config):
             rounds = (len(candidates) - 1).bit_length()
             visits_per_action = max(1, remaining // (rounds * len(candidates)))
             for _ in range(visits_per_action):
-                for slot in candidates:
+                for slot in cast(Iterable[np.intp], candidates):
                     run(slot)
             scores = improved_logits(root, config) + noise
             order = np.argsort(-scores[candidates], kind="stable")
             candidates = candidates[order[: (len(candidates) + 1) // 2]]
-        winner = int(candidates[0])
+        winner = candidates.item(0)
         while remaining:
             run(winner)
     finally:
         session.end_search(checkpoint)
 
     weights = softmax(improved_logits(root, config))
-    return TreeResult(int(root.action_ids[winner]), root.action_ids, weights, root.visits, depth_reached)
+    return TreeResult(root.action_ids.item(winner), root.action_ids, weights, root.visits, depth_reached)

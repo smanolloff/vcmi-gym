@@ -1,25 +1,46 @@
+"""Test rewindable tree search, model checkpoints, and losses."""
+
+from __future__ import annotations
+
 import unittest
-from types import SimpleNamespace
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
 from .actors import label_game
+from .test_gaz import FixedNoise
 from .tree import SearchConfig, make_node, simulate, tree_search
+
+if TYPE_CHECKING:
+    from ..gnn_model import Observation
+
+
+class _Decision(NamedTuple):
+    id: int
+    player: int | None
+    observation: Observation
+    terminal: bool
+    winner: int | None
 
 
 class Session:
-    def __init__(self, positions):
-        self.positions = positions
-        self.actions = []
-        self.id = 0
-        self.active = False
-        self.publish("root")
+    """A deterministic tree that returns a fresh ID each time it publishes a decision."""
 
-    def publish(self, position):
+    def __init__(self, positions: dict[str, tuple[int | None, dict[int, str]]]) -> None:
+        self.positions: dict[str, tuple[int | None, dict[int, str]]] = positions
+        self.actions: list[int] = []
+        self.id: int = 0
+        self.active: bool = False
+        self.position: str = "root"
+        self.decision: _Decision = self.publish(self.position)
+
+    def publish(self, position: str) -> _Decision:
+        """Replace the fixture's visible decision and advance its ID."""
         self.position = position
         self.id += 1
         player, edges = self.positions[position]
-        self.decision = SimpleNamespace(
+        self.decision = _Decision(
             id=self.id,
             player=player,
             observation={"active_action_ids": np.array(list(edges), dtype=np.int64)},
@@ -28,36 +49,45 @@ class Session:
         )
         return self.decision
 
-    def checkpoint(self):
+    def checkpoint(self) -> str:
+        """Save the fixture's root position."""
         assert not self.active
         self.active = True
         return self.position
 
-    def restore(self, position):
+    def restore(self, position: str) -> _Decision:
+        """Publish a fresh decision for the saved position."""
         assert self.active
         return self.publish(position)
 
-    def end_search(self, position):
+    def end_search(self, position: str) -> _Decision:
+        """Restore the root and clear the in-progress search flag."""
         decision = self.restore(position)
         self.active = False
         return decision
 
-    def step(self, decision_id, action):
+    def step(self, decision_id: int, action: int) -> _Decision:
+        """Follow the specified edge in the fixture tree."""
         assert decision_id == self.id, (decision_id, self.id)
         self.actions.append(action)
         return self.publish(self.positions[self.position][1][action])
 
 
-def winner(decision, depth):
+def winner(decision: _Decision, _depth: int) -> int | None:
+    """Return the fixture outcome, if any."""
     return decision.winner
 
 
-def evaluate(obs):
-    return np.zeros(len(obs["active_action_ids"])), 0.0
+def evaluate(obs: Observation) -> tuple[NDArray[np.float64], float]:
+    """Assign a uniform prior and neutral value to every fixture position."""
+    return np.zeros(cast(NDArray[np.int64], obs["active_action_ids"]).size), 0.0
 
 
 class TreeTest(unittest.TestCase):
-    def test_search_runs_deeper_and_rewinds_from_terminal(self):
+    """Check tree search statistics and deterministic replay."""
+
+    def test_search_runs_deeper_and_rewinds_from_terminal(self) -> None:
+        """Unroll a second move and restore the root when search finishes."""
         battle = Session(
             {
                 "root": (0, {51: "same", 33: "other"}),
@@ -74,13 +104,14 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(found.action, 51)
         self.assertEqual(found.depth_reached, 2)
         self.assertEqual(found.root_visits.tolist(), [4, 4])
-        self.assertGreater(found.action_weights[0], 0.9)
+        self.assertGreater(found.action_weights.item(0), 0.9)
         self.assertEqual(battle.position, "root")
         self.assertGreater(battle.decision.id, start_id)
         self.assertFalse(battle.active)
         self.assertFalse(battle.step(battle.decision.id, found.action).terminal)
 
-    def test_halving_reallocates_budget_to_survivors_but_weights_all_legal_actions(self):
+    def test_halving_reallocates_budget_to_survivors_but_weights_all_legal_actions(self) -> None:
+        """Stop sampling eliminated actions without removing them from the target."""
         battle = Session(
             {
                 "root": (0, {53: "0", 101: "1", 3: "0", 9: "1", 41: "-1"}),
@@ -93,35 +124,42 @@ class TreeTest(unittest.TestCase):
         found = tree_search(battle, evaluate, winner, None, config)
         self.assertEqual(found.action, 53)
         self.assertEqual(found.root_visits.tolist(), [3, 1, 3, 1, 0])
-        self.assertGreater(found.action_weights[-1], 0)
+        self.assertGreater(found.action_weights.item(-1), 0)
         self.assertAlmostEqual(found.action_weights.sum(), 1)
 
-    def test_root_noise_changes_selection_but_not_policy_target(self):
+    def test_root_noise_changes_selection_but_not_policy_target(self) -> None:
+        """Use noise to choose a move, not as part of the training target."""
         battle = Session({"root": (0, {12: "-1", 51: "-1"}), "-1": (None, {})})
-        rng = SimpleNamespace(gumbel=lambda size: np.array([0.0, 2.0]))
+        rng = FixedNoise([0.0, 2.0])
         config = SearchConfig(simulations=1)
         found = tree_search(battle, lambda obs: (np.array([1.0, 0.0]), 0.0), winner, rng, config)
         self.assertEqual(found.action, 51)
         self.assertEqual(found.root_visits.tolist(), [0, 1])
-        self.assertGreater(found.action_weights[0], found.action_weights[1])
+        self.assertGreater(found.action_weights.item(0), found.action_weights.item(1))
 
-    def test_leaf_backup_changes_sign_only_when_player_changes(self):
+    def test_leaf_backup_changes_sign_only_when_player_changes(self) -> None:
+        """Back up the same value for consecutive decisions by one player."""
         for next_player, expected in ((0, 0.75), (1, -0.75)):
             with self.subTest(next_player=next_player):
                 battle = Session({"root": (0, {12: "child"}), "child": (next_player, {7: "0"}), "0": (None, {})})
                 root = make_node(battle.decision, evaluate)
-                leaf = lambda obs: (np.zeros(1), 0.75)
+
+                def leaf(_obs: Observation) -> tuple[NDArray[np.float64], float]:
+                    return np.zeros(1), 0.75
+
                 depth = simulate(battle, battle.decision, root, 0, leaf, winner, SearchConfig())
                 self.assertEqual(depth, 1)
-                self.assertAlmostEqual(root.value_sums[0], expected)
+                self.assertAlmostEqual(root.value_sums.item(0), expected)
 
-    def test_depth_cap_and_fresh_ids(self):
+    def test_depth_cap_and_fresh_ids(self) -> None:
+        """Respect the depth bound even when replay publishes new decision IDs."""
         battle = Session({"root": (0, {12: "child", 15: "child"}), "child": (1, {7: "0"}), "0": (None, {})})
         found = tree_search(battle, evaluate, winner, None, SearchConfig(6, 2, 1, 0))
         self.assertEqual(found.depth_reached, 1)
         self.assertNotIn(7, battle.actions)
 
-    def test_only_action_has_one_hot_target_without_search(self):
+    def test_only_action_has_one_hot_target_without_search(self) -> None:
+        """Skip simulation for a forced move."""
         battle = Session({"root": (0, {12: "0"}), "0": (None, {})})
         found = tree_search(battle, None, winner, None, SearchConfig())
         self.assertEqual(found.action, 12)
@@ -129,14 +167,18 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(found.root_visits.tolist(), [0])
         self.assertFalse(battle.active)
 
-    def test_game_targets_use_player_not_move_parity(self):
-        rows = [(dict(), player, np.ones(1)) for player in (1, 1, 0, 1)]
+    def test_game_targets_use_player_not_move_parity(self) -> None:
+        """Label stored observations by the actual player, not the step index."""
+        rows: list[tuple[Observation, int, NDArray[np.float64]]] = [({}, player, np.ones(1)) for player in (1, 1, 0, 1)]
         self.assertEqual([s.value for s in label_game(rows, 1)], [1, 1, -1, 1])
         self.assertEqual([s.value for s in label_game(rows, -1)], [0, 0, 0, 0])
 
 
 class ModelStateTest(unittest.TestCase):
-    def test_loads_bare_and_wrapped_state_dicts(self):
+    """Check checkpoint loading for a single shared network."""
+
+    def test_loads_bare_and_wrapped_state_dicts(self) -> None:
+        """Accept state dicts with or without the wrapper prefix."""
         from torch import nn, testing
 
         from .model import load_model_state
@@ -149,7 +191,8 @@ class ModelStateTest(unittest.TestCase):
             load_model_state(target, state)
             testing.assert_close(target.state_dict(), source.state_dict())
 
-    def test_rejects_separate_policy_and_value_state_dicts(self):
+    def test_rejects_separate_policy_and_value_state_dicts(self) -> None:
+        """Reject incompatible checkpoints containing two networks."""
         from torch import nn
 
         from .model import load_model_state
@@ -162,7 +205,10 @@ class ModelStateTest(unittest.TestCase):
 
 
 class LearnerTest(unittest.TestCase):
-    def test_ragged_policy_loss_matches_independent_log_softmax(self):
+    """Check the learner's ragged policy objective."""
+
+    def test_ragged_policy_loss_matches_independent_log_softmax(self) -> None:
+        """Normalize the policy loss per graph with finite gradients."""
         import torch
 
         from .learning import policy_loss
@@ -175,8 +221,10 @@ class LearnerTest(unittest.TestCase):
         ).mean()
         loss = policy_loss(logits, graph_index, weights, 3)
         torch.testing.assert_close(loss, expected)
-        loss.backward()
-        self.assertTrue(torch.isfinite(logits.grad).all())
+        torch.autograd.backward(loss)
+        grad = logits.grad
+        assert grad is not None
+        self.assertTrue(torch.isfinite(grad).all())
 
 
 if __name__ == "__main__":

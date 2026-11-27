@@ -14,85 +14,123 @@
 # limitations under the License.
 # =============================================================================
 
-from .decoder.other import HexAction
+"""Interactive inspection and action selection for a v16 graph battle."""
 
-# from vcmi_gym.envs.v16.test_helper import *; from vcmi_gym.envs.v16.vcmi_env import VcmiEnv; env = VcmiEnv(mapname="gym/generated/4096/4x1024.vmap", role="defender", town_chance=100); t = TestHelper(env)
+from collections.abc import Iterable
+from typing import Protocol, cast
 
-AMOVE_TR = HexAction.AMOVE_TR
-AMOVE_R = HexAction.AMOVE_R
-AMOVE_BR = HexAction.AMOVE_BR
-AMOVE_BL = HexAction.AMOVE_BL
-AMOVE_L = HexAction.AMOVE_L
-AMOVE_TL = HexAction.AMOVE_TL
-AMOVE_2TR = HexAction.AMOVE_2TR
-AMOVE_2R = HexAction.AMOVE_2R
-AMOVE_2BR = HexAction.AMOVE_2BR
-AMOVE_2BL = HexAction.AMOVE_2BL
-AMOVE_2L = HexAction.AMOVE_2L
-AMOVE_2TL = HexAction.AMOVE_2TL
+from ._types import EdgeKey
+from .decode import DecodedNode, dump
+from .pyconnector import ACTION_TYPES
+from .vcmi_env import Action, BattleInfo, VcmiEnv
+
+
+class _Hex(DecodedNode, Protocol):
+    Y_COORD: int
+    X_COORD: int
 
 
 class TestHelper:
-    def __init__(self, env, auto_render=True):
-        self.env = env
-        self.term = False
-        self.auto_render = auto_render
-        self.env.reset()
-        self.battlefield = self.env.decode()
-        self.render()
+    """Select legal battle actions by type and inspect decoded graph nodes."""
 
-    def render(self):
+    def __init__(self, env: VcmiEnv, auto_render: bool = True) -> None:
+        self.env: VcmiEnv = env
+        self.auto_render: bool = auto_render
+        self.battlefield: dict[str, list[DecodedNode]] = {}
+        self.term: bool = False
+        self.rew: float = 0
+        self.info: BattleInfo = {}
+        self.reset()
+
+    def render(self) -> None:
+        """Print the current battle rendering."""
         print(self.env.render())
 
-    def reset(self):
-        self.env.reset()
-        self.battlefield = self.env.decode()
-        self.render()
+    def reset(self) -> None:
+        """Start a fresh battle and decode its first observation."""
+        _, self.info = self.env.reset()
+        self.term, self.rew = False, 0
+        self._refresh()
 
-    def _maybe_render(self, action):
+    def _refresh(self) -> None:
+        self.battlefield = self.env.decode()
+        if self.auto_render:
+            self.render()
+
+    def _hex_id(self, y: int, x: int) -> int:
+        for i, row in enumerate(self.battlefield["Hex"]):
+            node = cast(_Hex, row)
+            if (node.Y_COORD + 1, node.X_COORD + 1) == (y, x):
+                return i
+        raise ValueError(f"No hex at {(y, x)}")
+
+    def _edges(self, key: EdgeKey) -> Iterable[tuple[int, int]]:
+        src, dst = cast(list[list[int]], self.env.obs["edges"][key]["index"].tolist())
+        return zip(src, dst, strict=True)
+
+    def _play_type(self, kind: str, candidates: set[int] | None = None) -> None:
+        obs = self.env.obs
+        active = cast(list[int], obs["active_action_ids"].tolist())
+        actions = Action.decode_many(obs["nodes"]["Action"][obs["active_action_ids"]])
+        matches = [
+            action_id
+            for action_id, action in zip(active, actions, strict=True)
+            if action.ACTION_TYPE == ACTION_TYPES[kind] and (candidates is None or action_id in candidates)
+        ]
+        assert len(matches) == 1, (kind, matches)
+        self.step(matches[0])
+
+    def step(self, action: int) -> None:
+        """Play a local action ID and update the decoded battlefield."""
+        _, self.rew, terminated, truncated, self.info = self.env.step(action)
+        self.term = terminated or truncated
+        self._refresh()
+
+    def wait(self) -> None:
+        """Play the legal wait action."""
+        self._play_type("WAIT")
+
+    def move(self, y: int, x: int) -> None:
+        """Move to a one-based battlefield coordinate."""
+        hex_id = self._hex_id(y, x)
+        self._play_type("MOVE", {action for action, end in self._edges(("Action", "EndsAt", "Hex")) if end == hex_id})
+
+    def shoot(self, y: int, x: int) -> None:
+        """Shoot the unit occupying a one-based battlefield coordinate."""
+        self._attack("SHOOT", "IsShotBy", y, x)
+
+    def melee(self, y: int, x: int, *, destination: tuple[int, int] | None = None) -> None:
+        """Attack a unit, optionally selecting the attacker's destination hex."""
+        self._attack("AMOVE", "IsMeleedBy", y, x, destination)
+
+    def amove(self, y: int, x: int, *, destination: tuple[int, int] | None = None) -> None:
+        """Play a melee attack with an optional destination hex."""
+        self.melee(y, x, destination=destination)
+
+    def _attack(self, kind: str, relation: str, y: int, x: int, destination: tuple[int, int] | None = None) -> None:
+        hex_id = self._hex_id(y, x)
+        targets = {unit for unit, occupied in self._edges(("Unit", "Occupies", "Hex")) if occupied == hex_id}
+        candidates = {action for unit, action in self._edges(("Unit", relation, "Action")) if unit in targets}
+        if destination is not None:
+            end_id = self._hex_id(*destination)
+            candidates &= {action for action, end in self._edges(("Action", "EndsAt", "Hex")) if end == end_id}
+        self._play_type(kind, candidates)
+
+    def defend(self) -> None:
+        """Defend, or reset if the battle has ended."""
+        if self.env.terminated or self.env.truncated:
+            self.reset()
+        else:
+            self.step(self.env.defend_action())
+
+    def random(self) -> None:
+        """Play a random legal action, or reset if the battle has ended."""
+        action = self.env.random_action()
         if action is None:
-            return
-
-        obs, self.rew, self.term, trunc, self.info = self.env.step(action)
-        self.battlefield = self.env.decode()
-        self.render()
-
-    def wait(self):
-        self._maybe_render(1)
-
-    # x: 1..15
-    # y: 1..11
-    def move(self, y, x):
-        a = self.battlefield.get_hex(y, x).action(HexAction.MOVE)
-        self._maybe_render(a)
-
-    def shoot(self, y, x):
-        a = self.battlefield.get_hex(y, x).action(HexAction.SHOOT)
-        self._maybe_render(a)
-
-    def melee(self, y, x, direction):
-        if isinstance(direction, str):
-            amove = getattr(HexAction, f"AMOVE_{direction}")
-        else:
-            amove = direction
-
-        a = self.battlefield.get_hex(y, x).action(amove)
-        self._maybe_render(a)
-
-    def amove(self, *args, **kwargs):
-        return self.melee(*args, **kwargs)
-
-    def defend(self):
-        if self.env.terminated or self.env.truncated:
             self.reset()
         else:
-            self._maybe_render(self.env.defend_action())
+            self.step(action)
 
-    def random(self):
-        if self.env.terminated or self.env.truncated:
-            self.reset()
-        else:
-            self._maybe_render(self.env.random_action())
-
-    def dump(self, y, x):
-        return self.battlefield.get_hex(y, x).dump()
+    def dump(self, y: int, x: int) -> None:
+        """Print all decoded attributes of one battlefield hex."""
+        dump(self.battlefield["Hex"][self._hex_id(y, x)])

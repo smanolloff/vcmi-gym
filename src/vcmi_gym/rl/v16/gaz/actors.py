@@ -1,25 +1,42 @@
 """Generate two-sided VCMI games with frozen, centrally batched inference."""
 
+from __future__ import annotations
+
 import multiprocessing as mp
 import os
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
+from multiprocessing.process import BaseProcess
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
-from .inference import serve_inference
-from .tree import outcome_value, tree_search
+from .inference import PipeEndpoint, Predict, serve_inference
+from .tree import SearchConfig, outcome_value, tree_search
+
+if TYPE_CHECKING:
+    from vcmi_gym.envs.v16.battle_session import BattleDecision
+
+    from ..gnn_model import Observation
+
+type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64]]
 
 
 @dataclass(frozen=True)
 class Sample:
-    observation: dict
+    """One training target for the acting player in a completed self-play game."""
+
+    observation: Observation
     player: int
-    policy: np.ndarray
+    policy: NDArray[np.float32] | NDArray[np.float64]
     value: float
 
 
 @dataclass
 class ActorStats:
+    """Aggregate battle and search counters reported by one worker."""
+
     games: int = 0
     wins: int = 0
     losses: int = 0
@@ -30,29 +47,35 @@ class ActorStats:
     max_depth: int = 0
 
 
-def label_game(trajectory, winner):
+def label_game(trajectory: Iterable[_Position], winner: int) -> list[Sample]:
+    """Assign the same outcome to each position from its acting player's perspective."""
     return [Sample(obs, player, policy, outcome_value(winner, player)) for obs, player, policy in trajectory]
 
 
-def play_games(conn, env_kwargs, indices, config, max_moves, mode):
-    from vcmi_gym.envs.v16 import BattleSession
+def play_games(
+    conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range, config: SearchConfig, max_moves: int, mode: str
+) -> None:
+    """Run a worker's battles, requesting network predictions from the parent process."""
+    from vcmi_gym.envs.v16.battle_session import BattleSession
     from vcmi_gym.envs.v16.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
     from vcmi_gym.envs.v16.vcmi_env import Global
 
-    rng = np.random.default_rng(env_kwargs["seed"])
-    session = BattleSession(**env_kwargs)
+    seed = env_kwargs["seed"]
+    assert isinstance(seed, int), seed
+    rng = np.random.default_rng(seed)
+    session = BattleSession(controllers=None, **env_kwargs)
     stats = ActorStats()
 
-    def request(kind, obs):
+    def request(kind: str, obs: Observation) -> object:
         conn.send((kind, [obs]))
-        (answer,) = conn.recv()
+        (answer,) = cast(list[object], conn.recv())
         return answer
 
-    def evaluate(obs):
-        return request("policy_value", obs)
+    def evaluate(obs: Observation) -> tuple[NDArray[np.float32], np.float32]:
+        return cast(tuple[NDArray[np.float32], np.float32], request("policy_value", obs))
 
-    def result(decision, ply):
-        fields = Global.decode_one(decision.observation["nodes"]["Global"][0])
+    def result(decision: BattleDecision, ply: int) -> tuple[int | None, bool]:
+        fields = Global.decode_one(cast(NDArray[np.float32], decision.observation["nodes"]["Global"][0]))
         if decision.terminal:
             winner = fields.BATTLE_WINNER
             if winner == COMBAT_RESULTS["DRAW"]:
@@ -63,14 +86,14 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
             return -1, True
         return None, False
 
-    def search_outcome(decision, depth):
+    def search_outcome(decision: BattleDecision, depth: int) -> int | None:
         return result(decision, ply + depth)[0]
 
     with conn:
         for game_number, game_index in enumerate(indices):
             decision = session.reset() if game_number else session.decision
             candidate_side = None if mode == "selfplay" else game_index % 2
-            trajectory = []
+            trajectory: list[_Position] = []
             ply = 0
             while True:
                 winner, cutoff = result(decision, ply)
@@ -78,6 +101,7 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
                     break
 
                 obs, player = decision.observation, decision.player
+                assert player is not None, decision.id
                 action_ids = obs["active_action_ids"]
                 if mode == "selfplay" or (mode == "search" and player == candidate_side):
                     found = tree_search(session, evaluate, search_outcome, rng, config)
@@ -88,10 +112,11 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
                         assert np.array_equal(action_ids, found.action_ids), "Search target action order changed"
                         trajectory.append((obs, player, found.action_weights.astype(np.float32)))
                 elif action_ids.size == 1:
-                    action = int(action_ids[0])
+                    action = action_ids.item(0)
                 else:
                     kind = "policy" if player == candidate_side else "baseline"
-                    action = int(action_ids[np.argmax(request(kind, obs))])
+                    logits = cast(NDArray[np.float32], request(kind, obs))
+                    action = action_ids.item(np.argmax(logits))
 
                 decision = session.step(session.decision.id, action)
                 ply += 1
@@ -113,11 +138,24 @@ def play_games(conn, env_kwargs, indices, config, max_moves, mode):
 
 
 def collect_games(
-    predict, env_kwargs, config, *, games, workers, max_batch, batch_wait, max_moves, mode="selfplay", on_game=None
-):
+    predict: Predict,
+    env_kwargs: dict[str, object],
+    config: SearchConfig,
+    *,
+    games: int,
+    workers: int,
+    max_batch: int,
+    batch_wait: float,
+    max_moves: int,
+    mode: str = "selfplay",
+    on_game: Callable[[Iterable[Sample]], None] | None = None,
+) -> dict[str, object]:
+    """Collect complete battles from workers and summarize their inference usage."""
+    seed = env_kwargs["seed"]
+    assert isinstance(seed, int), seed
     assert 1 <= workers <= games, (workers, games)
     ctx = mp.get_context("spawn")
-    actors = {}
+    actors: dict[PipeEndpoint, BaseProcess] = {}
     try:
         for i in range(workers):
             parent, child = ctx.Pipe()
@@ -125,7 +163,7 @@ def collect_games(
                 target=play_games,
                 args=(
                     child,
-                    dict(env_kwargs, seed=env_kwargs["seed"] + i),
+                    dict(env_kwargs, seed=seed + i),
                     range(i, games, workers),
                     config,
                     max_moves,
@@ -154,6 +192,9 @@ def collect_games(
                 worker.terminate()
             worker.join()
 
-    stats = {key: (max if key == "max_depth" else sum)(s[key] for s in summaries) for key in summaries[0]}
+    counters = cast(list[dict[str, int]], summaries)
+    stats: dict[str, object] = {
+        key: (max if key == "max_depth" else sum)(s[key] for s in counters) for key in counters[0]
+    }
     stats["inference"] = {kind: asdict(s) for kind, s in inference.items()}
     return stats

@@ -1,15 +1,25 @@
 """Learn from ragged Gumbel policy targets and zero-sum game outcomes."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable
 from time import perf_counter
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+from torch.nn import functional
 
-from .inference import graph_batch, policy_value
+from .actors import Sample
+from .inference import GNNInference, graph_batch, policy_value
+
+if TYPE_CHECKING:
+    from ..gnn_model import GNNModel
 
 
-def policy_loss(logits, graph_index, weights, graph_count):
+def policy_loss(
+    logits: torch.Tensor, graph_index: torch.Tensor, weights: torch.Tensor, graph_count: int
+) -> torch.Tensor:
     """Mean cross-entropy with a separate log-softmax for each graph."""
     maxima = logits.new_full((graph_count,), -torch.inf).scatter_reduce_(0, graph_index, logits.detach(), reduce="amax")
     centered = logits - maxima[graph_index]
@@ -17,15 +27,26 @@ def policy_loss(logits, graph_index, weights, graph_count):
     return -(weights * (centered - log_norm[graph_index])).sum() / graph_count
 
 
-def learn(model, inference, optimizer, replay, rng, *, updates, batch_size):
+def learn(
+    model: GNNModel,
+    inference: GNNInference,
+    optimizer: torch.optim.Optimizer,
+    replay: Iterable[Sample],
+    rng: np.random.Generator,
+    *,
+    updates: int,
+    batch_size: int,
+) -> dict[str, float]:
+    """Fit the shared GNN to replay samples and report the mean losses."""
     start = perf_counter()
     samples = list(replay)
     assert samples, "Replay contains no completed decisions"
     batch_size = min(batch_size, len(samples))
-    losses = []
+    losses: list[torch.Tensor] = []
     model.train()
     for _ in range(updates):
-        chosen = [samples[i] for i in rng.choice(len(samples), size=batch_size, replace=False)]
+        indices = cast(Iterable[np.intp], rng.choice(len(samples), size=batch_size, replace=False))
+        chosen = [samples[i] for i in indices]
         batch = graph_batch([s.observation for s in chosen], inference.device)
         weights = torch.as_tensor(np.concatenate([s.policy for s in chosen]), device=inference.device)
         outcomes = torch.as_tensor([s.value for s in chosen], dtype=torch.float32, device=inference.device)
@@ -33,11 +54,16 @@ def learn(model, inference, optimizer, replay, rng, *, updates, batch_size):
         (logits, graph_index, _, graph_count), values = policy_value(model, batch)
         assert logits.shape == weights.shape, (logits.shape, weights.shape)
         loss_p = policy_loss(logits.float(), graph_index, weights, graph_count)
-        loss_v = F.mse_loss(values, outcomes)
-        (loss_p + loss_v).backward()
+        loss_v = functional.mse_loss(values, outcomes)
+        torch.autograd.backward(torch.add(loss_p, loss_v))
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         losses.append(torch.stack((loss_p.detach(), loss_v.detach())))
     model.eval()
-    p, v = torch.stack(losses).mean(0).cpu().tolist()
-    return dict(policy_loss=p, value_loss=v, seconds=perf_counter() - start, batch_size=batch_size)
+    p, v = torch.stack(losses).mean(0).cpu().unbind()
+    return {
+        "policy_loss": float(p),
+        "value_loss": float(v),
+        "seconds": perf_counter() - start,
+        "batch_size": batch_size,
+    }

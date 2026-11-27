@@ -1,74 +1,90 @@
+"""Gymnasium adapters for legacy actions and irregular graph observations."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import ClassVar, TypedDict, cast, override
+
 import gymnasium as gym
 import numpy as np
+from numpy.typing import NDArray
+
+type DiscreteAction = int | np.int64
 
 
-class LegacyActionSpaceWrapper(gym.Wrapper):
-    """
-    Simulates action offset for legacy envs where retreat
-    action (0) was removed and instead action 1 became 0,
-    2 became 1, etc
-    """
+class LegacyObservation[Obs](TypedDict):
+    """A legacy observation with separate policy inputs and auxiliary data."""
 
-    @property
-    def action_space(self):
-        return gym.spaces.Discrete(n=self.env.action_space.n - 1)
-
-    def action_mask(self):
-        return self.env.action_mask()[1:]
-
-    def step(self, action):
-        return self.env.step(action + 1)
+    observation: Obs
+    action_mask: NDArray[np.bool_]
+    links: object
 
 
-class LegacyObservationSpaceWrapper(gym.Wrapper):
-    """
-    Converts dict-observation space (with keys "observation", "action_mask")
-    to plain observation space (value from "observation"), as well as
-    adds the `action_mask()` method.
-    """
+class LegacyActionSpaceWrapper[Obs](gym.ActionWrapper[Obs, DiscreteAction, DiscreteAction]):
+    """Hide retreat (action zero) and shift the remaining actions down by one."""
 
-    @property
-    def observation_space(self):
-        return self.env.observation_space["observation"]
+    def __init__(self, env: gym.Env[Obs, DiscreteAction]) -> None:
+        super().__init__(env)
+        space = env.action_space
+        assert isinstance(space, gym.spaces.Discrete), type(space)
+        discrete = cast(gym.spaces.Discrete[np.int64], space)
+        self.action_space: gym.spaces.Space[DiscreteAction] = cast(
+            gym.spaces.Space[DiscreteAction], gym.spaces.Discrete(n=int(discrete.n) - 1)
+        )
 
-    def action_mask(self):
+    @override
+    def action(self, action: DiscreteAction) -> DiscreteAction:
+        """Convert a legacy action ID to the wrapped environment's ID."""
+        return int(action) + 1
+
+    def action_mask(self) -> NDArray[np.bool_]:
+        """Return the wrapped action mask without the retreat entry."""
+        mask = cast(Callable[[], NDArray[np.bool_]], self.env.get_wrapper_attr("action_mask"))
+        return mask()[1:]
+
+
+class LegacyObservationSpaceWrapper[Obs, Act](gym.ObservationWrapper[Obs, Act, LegacyObservation[Obs]]):
+    """Expose the policy observation and retain its mask and links separately."""
+
+    def __init__(self, env: gym.Env[LegacyObservation[Obs], Act]) -> None:
+        super().__init__(env)
+        space = env.observation_space
+        assert isinstance(space, gym.spaces.Dict), type(space)
+        self.observation_space: gym.spaces.Space[Obs] = cast(gym.spaces.Space[Obs], space["observation"])
+        self._dict_obs: LegacyObservation[Obs] | None = None
+
+    @override
+    def observation(self, observation: LegacyObservation[Obs]) -> Obs:
+        """Keep the full observation and return only its policy input."""
+        self._dict_obs = observation
+        return observation["observation"]
+
+    def action_mask(self) -> NDArray[np.bool_]:
+        """Return the legal-action mask from the latest observation."""
+        assert self._dict_obs is not None, "Reset the environment before reading its action mask"
         return self._dict_obs["action_mask"]
 
-    def links(self):
+    def links(self) -> object:
+        """Return the auxiliary links from the latest observation."""
+        assert self._dict_obs is not None, "Reset the environment before reading its links"
         return self._dict_obs["links"]
 
-    def step(self, *args, **kwargs):
-        obs, *rest = self.env.step(*args, **kwargs)
-        self._dict_obs = obs
-        return obs["observation"], *rest
 
-    def reset(self, *args, **kwargs):
-        obs, *rest = self.env.reset(*args, **kwargs)
-        self._dict_obs = obs
-        return obs["observation"], *rest
+class BlankObservationSpaceWrapper[Obs, Act](gym.ObservationWrapper[NDArray[np.float32], Act, Obs]):
+    """Give vector environments a fixed-size placeholder for an irregular graph."""
 
+    EMPTY_OBS: ClassVar[NDArray[np.float32]] = np.zeros(1, dtype=np.float32)
+    SPACE: ClassVar[gym.spaces.Box] = gym.spaces.Box(low=0, high=0, shape=(1,), dtype=np.float32)
 
-class BlankObservationSpaceWrapper(gym.Wrapper):
-    """
-    Designed for env v16+ where the observation space has irregular shape
-    on each step and gymnasium's AsyncVectorEnv can't batch it, throwing an
-    error.
-    """
+    def __init__(self, env: gym.Env[Obs, Act]) -> None:
+        super().__init__(env)
+        self.observation_space: gym.spaces.Space[NDArray[np.float32]] = self.SPACE
 
-    EMPTY_OBS = np.empty(1)
-    SPACE = gym.spaces.Box(low=0, high=0, shape=(1,))
+    @override
+    def observation(self, observation: Obs) -> NDArray[np.float32]:
+        """Return the fixed-size placeholder instead of the graph."""
+        return self.EMPTY_OBS
 
-    @property
-    def observation_space(self):
-        return BlankObservationSpaceWrapper.SPACE
-
-    def step(self, *args, **kwargs):
-        obs, *rest = self.env.step(*args, **kwargs)
-        return BlankObservationSpaceWrapper.EMPTY_OBS, *rest
-
-    def reset(self, *args, **kwargs):
-        obs, *rest = self.env.reset(*args, **kwargs)
-        return BlankObservationSpaceWrapper.EMPTY_OBS, *rest
-
-    def graph_obs(self):
-        return self.env.obs
+    def graph_obs(self) -> Obs:
+        """Read the environment's current graph, including after a rewind."""
+        return cast(Obs, self.env.get_wrapper_attr("obs"))

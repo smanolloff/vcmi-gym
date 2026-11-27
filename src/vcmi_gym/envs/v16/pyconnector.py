@@ -8,274 +8,278 @@
 #    http://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
+# distanceributed under the License is distanceributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # =============================================================================
 
+"""Typed Python interface to the v16 native VCMI connector."""
+
+from __future__ import annotations
+
 import os
 import threading
 import warnings
+from collections.abc import Callable
+from functools import wraps
+from importlib import import_module
+from logging import Logger
+from typing import ClassVar, Concatenate, Protocol, cast
 
 from ..util import log
+from ._types import EdgeKey, FeatureSchema, GraphObservation, NativeDecision
 
-if os.getenv("VCMIGYM_DEBUG", None) == "1":
-    from ...connectors.build import exporter_v16 as exporter
-else:
-    from ...connectors.rel import exporter_v16 as exporter
-
-MAX_ROUNDS = exporter.get_max_rounds()
-COMBAT_RESULTS = exporter.get_combat_results()
-ACTION_TYPES = exporter.get_action_types()
-
-# NODE_TYPES:
-# {
-#   "Global": {
-#       "size": 10
-#       "attributes": [
-#           {'name': 'BATTLE_WINNER', 'encoding': 'CATEGORICAL', 'size': 4, 'vmax': 3},
-#           {'name': 'BATTLE_ROUND', 'encoding': 'LINNORM', 'size': 1, 'vmax': 31},
-#           ...
-#       ]
-#   },
-#   "Player": {...},
-#   "Hex": {...}
-#   ...
-# }
-NODE_TYPES = exporter.get_node_types()
-
-# EDGE_TYPES:
-# {
-#   ("Global", "To", "Player"): {
-#       "size": 0
-#       "attributes": []
-#   },
-#   ("Hex", "Adjacent", "Hex"): {
-#       "size": 6,
-#       "attributes": [
-#           {"name": "DIRECTION", "encoding": "CATEGORICAL", "size": 6, "vmax": 5}
-#       ]
-#   }
-#   ...
-# }
-EDGE_TYPES = exporter.get_edge_types()
-
-# HEX_STATE_MAP = types.MappingProxyType(OrderedDict([(state, i) for i, state in enumerate(EXPORTER.get_hex_states())]))
-
-TRACE = os.getenv("VCMIGYM_DEBUG", None) == "1"
-MAXLEN = 80
-
-# # Same as connector's P_Result, but with values converted to ctypes
-# # TODO: this class is redundant, return original result to VcmiEnv instead
-# class PyResult():
-#     def __init__(self, result):
-#         self.state = result.get_state()
-#         self.mask = result.get_action_mask()
-#         self.links_dict = result.get_links_dict().items()
-#         self.errcode = result.get_errcode()
+TRACE = os.getenv("VCMIGYM_DEBUG", "0") == "1"
+_NATIVE_PACKAGE = "build" if TRACE else "rel"
 
 
-def tracelog(func, maxlen=MAXLEN):
+class _Exporter(Protocol):
+    def get_max_rounds(self) -> int: ...
+    def get_combat_results(self) -> dict[str, int]: ...
+    def get_action_types(self) -> dict[str, int]: ...
+    def get_node_types(self) -> dict[str, FeatureSchema]: ...
+    def get_edge_types(self) -> dict[EdgeKey, FeatureSchema]: ...
+
+
+class _NativeConnector(Protocol):
+    def start(self) -> None: ...
+    def shutdown(self) -> None: ...
+    def getLogs(self) -> list[str]: ...  # noqa: N802 - Native method name.
+    def connect(self, side: int) -> tuple[int, GraphObservation]: ...
+    def reset(self, side: int) -> tuple[int, GraphObservation]: ...
+    def step(self, side: int, action: int) -> tuple[int, GraphObservation]: ...
+    def render(self, side: int) -> tuple[int, str]: ...
+    def capture_server_checkpoint(self, side: int) -> object: ...
+    def checkpoint(self, side: int) -> object: ...
+    def restore(self, side: int, checkpoint: object, finish: bool) -> GraphObservation: ...
+    def connect_battle(self) -> NativeDecision: ...
+    def step_battle(self, decision_id: int, action: int) -> NativeDecision: ...
+    def checkpoint_battle(self, decision_id: int) -> object: ...
+    def restore_battle(self, checkpoint: object, finish: bool) -> NativeDecision: ...
+    def reset_battle(self) -> NativeDecision: ...
+    def render_battle(self, decision_id: int) -> str: ...
+
+
+class _ConnectorModule(Protocol):
+    @property
+    def ThreadConnector(self) -> Callable[..., _NativeConnector]: ...  # noqa: N802 - Native class name.
+
+
+class _Logged(Protocol):
+    @property
+    def logger(self) -> Logger: ...
+
+
+_exporter = cast(_Exporter, cast(object, import_module(f"...connectors.{_NATIVE_PACKAGE}.exporter_v16", __package__)))
+MAX_ROUNDS = _exporter.get_max_rounds()
+COMBAT_RESULTS = _exporter.get_combat_results()
+ACTION_TYPES = _exporter.get_action_types()
+NODE_TYPES = _exporter.get_node_types()
+EDGE_TYPES = _exporter.get_edge_types()
+
+
+def tracelog[Owner: _Logged, Result, **P](
+    func: Callable[Concatenate[Owner, P], Result],
+) -> Callable[Concatenate[Owner, P], Result]:
+    """Log connector calls in debug mode without changing their signatures."""
     if not TRACE:
         return func
 
-    def wrapper(*args, **kwargs):
-        this = args[0]
-        this.logger.debug("Begin: %s (args=%s, kwargs=%s)" % (func.__name__, args[1:], log.trunc(repr(kwargs), maxlen)))
-        result = func(*args, **kwargs)
-        this.logger.debug("End: %s (return %s)" % (func.__name__, log.trunc(repr(result), maxlen)))
+    @wraps(func)
+    def wrapper(owner: Owner, /, *args: P.args, **kwargs: P.kwargs) -> Result:
+        owner.logger.debug("Begin: %s (args=%s, kwargs=%.80s)", func.__name__, args, repr(kwargs))
+        result = func(owner, *args, **kwargs)
+        owner.logger.debug("End: %s (return %.80s)", func.__name__, repr(result))
         return result
 
     return wrapper
 
 
 class PyConnector:
-    VCMI_STARTED = False
+    """Own a native VCMI thread or share it with a second environment."""
 
-    #
-    # MAIN PROCESS
-    #
+    VCMI_STARTED: ClassVar[bool] = False
+
     def __init__(
-        self, loglevel, logtag, maxlogs, user_timeout, vcmi_timeout, boot_timeout, allow_retreat, main_connector=None
+        self, loglevel: str, logtag: str, maxlogs: int, user_timeout: int, vcmi_timeout: int, boot_timeout: int
     ):
-        self.loglevel = loglevel
-        self.logtag = f"PyConnector({logtag})"
-        self.maxlogs = maxlogs
-        self.boot_timeout = boot_timeout or 99999
-        self.vcmi_timeout = vcmi_timeout or 99999
-        self.user_timeout = user_timeout or 99999
-        self.logger = log.get_logger(self.logtag, self.loglevel)
-        self.startlock = threading.RLock()
-        self.started = threading.Event()
-        self.termlock = threading.RLock()
-        self.finished = threading.Event()
+        self.loglevel: str = loglevel
+        self.logtag: str = f"PyConnector({logtag})"
+        self.maxlogs: int = maxlogs
+        self.boot_timeout: int = boot_timeout or 99999
+        self.vcmi_timeout: int = vcmi_timeout or 99999
+        self.user_timeout: int = user_timeout or 99999
+        self.logger: Logger = log.get_logger(self.logtag, self.loglevel)
+        self.startlock: threading.RLock = threading.RLock()
+        self.started: threading.Event = threading.Event()
+        self.termlock: threading.RLock = threading.RLock()
+        self.finished: threading.Event = threading.Event()
+        self.thread: threading.Thread | None = None
+        self._connector: _NativeConnector | None = None
+        self._owns_thread: bool = True
+        self.side: int | None = None
+
+    @property
+    def _native(self) -> _NativeConnector:
+        connector = self._connector
+        assert connector is not None, "VCMI connector has not started"
+        return connector
+
+    @property
+    def _connected_side(self) -> int:
+        side = self.side
+        assert side is not None, "VCMI connector has not connected as a player"
+        return side
+
+    def _check_thread(self) -> None:
+        assert self.thread is not None and self.thread.is_alive(), "VCMI thread is dead."
 
     @tracelog
-    def start(self, main_connector=None, **kwargs):
-        if main_connector:
+    def start(self, main_connector: PyConnector | None = None, **kwargs: object) -> None:
+        """Start VCMI or reuse the primary environment's existing thread."""
+        if main_connector is not None:
             self.logger.info("Dual-env setup detected, using primary connector VCMI threadconnector.")
             self.thread = main_connector.thread
-            self._connector = main_connector._connector
+            self._connector = main_connector._native
+            self._owns_thread = False
             return
 
         if self.__class__.VCMI_STARTED:
             warnings.warn(
                 f"A VCMI instance has previously been started in this process (PID={os.getpid()}). "
                 "VCMI does not perform full cleanup on shutdown and leaves an inconsistent global state behind. "
-                "Attempting to start another VCMI instance will cause undefined behaviour."
+                "Attempting to start another VCMI instance will cause undefined behaviour.",
+                stacklevel=2,
             )
             raise RuntimeError("Cannot start another VCMI instance in this process.")
 
         with self.startlock:
             if self.started.is_set():
-                warnings.warn("PyConnector is already started")
+                warnings.warn("PyConnector is already started", stacklevel=2)
                 return
 
             self.thread = threading.Thread(target=self.start_connector, kwargs=kwargs, name="VCMI", daemon=True)
-
             self.thread.start()
             self.started.wait()
 
-    def shutdown(self):
+    def shutdown(self) -> None:
+        """Stop an owned thread and release the connector logger."""
         with self.termlock:
             if self.finished.is_set():
                 return
 
-            if hasattr(self, "thread") and not hasattr(self, "main_connector"):
+            thread = self.thread
+            if self._owns_thread and thread is not None and thread.is_alive():
                 try:
-                    if self.thread.is_alive():
-                        self._connector.shutdown()
-                        if self.finished.wait(5):
-                            self.thread.join()
-                            self.logger.info("VCMI shutdown complete")
-                        else:
-                            raise Exception("VCMI shutdown timed out after 5s")
-                except Exception as e:
-                    # XXX: the VCMI thread [[noreturn]] and terminates only through exceptions
-                    # self.logger.error("Could not join self.thread: %s" % str(e))
-                    self.logger.info("self.thread terminated with: %s" % str(e))
+                    self._native.shutdown()
+                    if not self.finished.wait(5):
+                        raise RuntimeError("VCMI shutdown timed out after 5s")
+                    thread.join()
+                    self.logger.info("VCMI shutdown complete")
+                except Exception as exc:
+                    # The native main loop exits by raising rather than by returning.
+                    self.logger.info("VCMI thread terminated with: %s", exc)
 
             self.finished.set()
-
-            for handler in self.logger.handlers:
+            for handler in self.logger.handlers[:]:
                 self.logger.removeHandler(handler)
                 handler.close()
-            del self.logger
 
-    @tracelog
-    def reset(self):
+    def _player_call[Result](self, func: Callable[[int], tuple[int, Result]]) -> Result:
         try:
-            assert self.thread.is_alive(), "VCMI thread is dead."
-            code, res = self._connector.reset(self.side)
-            assert code == 0, "bad return code: %s" % code
-            return res
-        except Exception as e:
-            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
-            for msg in self._connector.getLogs():
+            self._check_thread()
+            code, result = func(self._connected_side)
+            assert code == 0, f"bad return code: {code}"
+            return result
+        except Exception as exc:
+            self.logger.error("Exception caught: %s\nConnector log dump:", exc)
+            for msg in self._native.getLogs():
                 print(msg)
             raise
 
     @tracelog
-    def step(self, action):
-        try:
-            assert self.thread.is_alive(), "VCMI thread is dead."
-            code, res = self._connector.step(self.side, action)
-            assert code == 0, "bad return code: %s" % code
-            return res
-        except Exception as e:
-            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
-            for msg in self._connector.getLogs():
-                print(msg)
-            raise
+    def reset(self) -> GraphObservation:
+        """Reset the battle for the connected player."""
+        return self._player_call(self._native.reset)
 
     @tracelog
-    def capture_server_checkpoint(self):
+    def step(self, action: int) -> GraphObservation:
+        """Apply a local action and return the next observation."""
+        return self._player_call(lambda side: self._native.step(side, action))
+
+    @tracelog
+    def capture_server_checkpoint(self) -> object:
         """Capture server battle state without consuming the current decision."""
-        assert self.thread.is_alive(), "VCMI thread is dead."
-        return self._connector.capture_server_checkpoint(self.side)
+        self._check_thread()
+        return self._native.capture_server_checkpoint(self._connected_side)
 
     @tracelog
-    def checkpoint(self):
-        assert self.thread.is_alive(), "VCMI thread is dead."
-        return self._connector.checkpoint(self.side)
+    def checkpoint(self) -> object:
+        """Save the current player decision."""
+        self._check_thread()
+        return self._native.checkpoint(self._connected_side)
 
     @tracelog
-    def restore(self, checkpoint, *, finish=False):
-        assert self.thread.is_alive(), "VCMI thread is dead."
-        return self._connector.restore(self.side, checkpoint, finish)
+    def restore(self, checkpoint: object, *, finish: bool = False) -> GraphObservation:
+        """Restore a saved player decision."""
+        self._check_thread()
+        return self._native.restore(self._connected_side, checkpoint, finish)
 
     @tracelog
-    def render(self):
-        try:
-            assert self.thread.is_alive(), "VCMI thread is dead."
-            print
-            code, res = self._connector.render(self.side)
-            assert code == 0, "bad return code: %s" % code
-            return res
-        except Exception as e:
-            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
-            for msg in self._connector.getLogs():
-                print(msg)
-            raise
+    def render(self) -> str:
+        """Render the current battle for the connected player."""
+        return self._player_call(self._native.render)
 
-    def connect_battle(self):
-        return self._connector.connect_battle()
+    def connect_battle(self) -> NativeDecision:
+        """Publish the first decision for a two-sided session."""
+        return self._native.connect_battle()
 
-    def step_battle(self, decision_id, action):
-        return self._connector.step_battle(decision_id, action)
+    def step_battle(self, decision_id: int, action: int) -> NativeDecision:
+        """Play the action for the side that owns the published decision."""
+        return self._native.step_battle(decision_id, action)
 
-    def checkpoint_battle(self, decision_id):
-        return self._connector.checkpoint_battle(decision_id)
+    def checkpoint_battle(self, decision_id: int) -> object:
+        """Checkpoint a published two-sided decision."""
+        return self._native.checkpoint_battle(decision_id)
 
-    def restore_battle(self, checkpoint, *, finish=False):
-        return self._connector.restore_battle(checkpoint, finish)
+    def restore_battle(self, checkpoint: object, *, finish: bool = False) -> NativeDecision:
+        """Rewind the battle and publish its restored decision."""
+        return self._native.restore_battle(checkpoint, finish)
 
-    def reset_battle(self):
-        return self._connector.reset_battle()
+    def reset_battle(self) -> NativeDecision:
+        """Start a fresh battle in the same session."""
+        return self._native.reset_battle()
 
-    def render_battle(self, decision_id):
-        return self._connector.render_battle(decision_id)
+    def render_battle(self, decision_id: int) -> str:
+        """Render the current two-sided decision."""
+        return self._native.render_battle(decision_id)
 
     @tracelog
-    def connect_as(self, perspective):
-        try:
-            assert self.thread.is_alive(), "VCMI thread is dead."
-            self.side = 0 if perspective == "attacker" else 1
-            code, res = self._connector.connect(self.side)
-            assert code == 0, "bad return code: %s" % code
-            return res
-        except Exception as e:
-            self.logger.error(f"Exception caught: {e!s}\nConnector log dump:")
-            for msg in self._connector.getLogs():
-                print(msg)
-            raise
+    def connect_as(self, perspective: str) -> GraphObservation:
+        """Connect to the attacker or defender side."""
+        self.side = 0 if perspective == "attacker" else 1
+        return self._player_call(self._native.connect)
 
-    #
-    # This method is the SUB-THREAD
-    # It never returns (enters infinite loop in vcmi's main function)
-    #
     @tracelog
-    def start_connector(self, **kwargs):
+    def start_connector(self, **kwargs: object) -> None:
+        """Create the native connector and enter its VCMI main loop."""
         self.logger.info("Starting VCMI")
-
-        if os.getenv("VCMIGYM_DEBUG", None) == "1":
+        if TRACE:
             print("Using debug connector...")
-            from ...connectors.build import connector_v16
-        else:
-            from ...connectors.rel import connector_v16
-
-        print("VCMI connector kwargs: %s" % str(kwargs))
-        self.logger.debug("VCMI connector kwargs: %s" % str(kwargs))
-        self._connector = connector_v16.ThreadConnector(
+        module = cast(
+            _ConnectorModule, cast(object, import_module(f"...connectors.{_NATIVE_PACKAGE}.connector_v16", __package__))
+        )
+        print("VCMI connector kwargs: %s" % kwargs)
+        self.logger.debug("VCMI connector kwargs: %s", kwargs)
+        self._connector = module.ThreadConnector(
             maxlogs=self.maxlogs,
             bootTimeout=self.boot_timeout,
             vcmiTimeout=self.vcmi_timeout,
             userTimeout=self.user_timeout,
             **kwargs,
         )
-
         self.__class__.VCMI_STARTED = True
         self.started.set()
-        self._connector.start()
+        self._native.start()
         self.finished.set()

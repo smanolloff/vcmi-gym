@@ -30,10 +30,11 @@ reportUnusedCallResult = false
 reportImplicitStringConcatenation = false # Long messages can wrap as adjacent literals.
 
 include = ["src/vcmi_gym"]
-exclude = ["src/vcmi_gym/**/v15", "src/vcmi_gym/connectors/pybind11"]
+extraPaths = ["src"]
+exclude = ["src/vcmi_gym/**/v15", "src/vcmi_gym/connectors"]
 ignore = [
     "src/vcmi_gym/**/v15",
-    "src/vcmi_gym/connectors/pybind11",
+    "src/vcmi_gym/connectors",
     "src/vcmi_gym/tools/arena.py",
     "src/vcmi_gym/tools/benchmark_venv.py",
 ]
@@ -43,7 +44,7 @@ line-length = 120
 include = ["src/vcmi_gym/**/*.py", "src/vcmi_gym/**/*.pyi"]
 extend-exclude = [
     "src/vcmi_gym/**/v15",
-    "src/vcmi_gym/connectors/pybind11",
+    "src/vcmi_gym/connectors",
     "src/vcmi_gym/tools/arena.py",
     "src/vcmi_gym/tools/benchmark_venv.py",
 ]

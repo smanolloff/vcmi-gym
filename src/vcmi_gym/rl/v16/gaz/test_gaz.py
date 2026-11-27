@@ -1,40 +1,68 @@
+"""Tests for one-ply search and batched worker inference."""
+
+from __future__ import annotations
+
 import unittest
-from multiprocessing import Pipe
+from multiprocessing import Pipe, current_process
 from threading import Thread
-from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
+from numpy.typing import NDArray
 
-from .inference import serve_inference
+from .inference import PipeEndpoint, serve_inference
 from .search import search
+
+if TYPE_CHECKING:
+    from multiprocessing.process import BaseProcess
+
+    from ..gnn_model import Observation
+
+
+class FixedNoise:
+    """Supply deterministic Gumbel samples to isolate candidate selection."""
+
+    def __init__(self, values: list[float]) -> None:
+        self.values: NDArray[np.float64] = np.asarray(values, dtype=np.float64)
+
+    def gumbel(self, *, size: int) -> NDArray[np.float64]:
+        """Return the fixture samples for the requested candidates."""
+        assert size == self.values.size, size
+        return self.values.copy()
 
 
 class Battle:
-    def __init__(self, ids=(101, 20, 99, 15)):
-        self.obs = {"active_action_ids": np.array(ids)}
-        self.root = self.obs
-        self.length = 0
-        self.ended = False
-        self.speculating = False
-        self.actions = []
+    """A rewindable battle fixture with terminal, live, and truncated actions."""
 
-    def checkpoint(self):
+    def __init__(self, ids: tuple[int, ...] = (101, 20, 99, 15)) -> None:
+        self.obs: Observation = {"active_action_ids": np.array(ids, dtype=np.int64)}
+        self.root: Observation = self.obs
+        self.length: int = 0
+        self.ended: bool = False
+        self.speculating: bool = False
+        self.actions: list[int] = []
+
+    def checkpoint(self) -> Observation:
+        """Start a speculative rollout from the root."""
         assert not self.speculating
         self.speculating = True
         return self.root
 
-    def restore(self, root):
+    def restore(self, root: Observation) -> None:
+        """Reset the fixture to the saved root."""
         assert self.speculating and root is self.root
         self.obs = root
         self.length = 0
         self.ended = False
 
-    def finish_rollout(self, root):
+    def finish_rollout(self, root: Observation) -> None:
+        """Rewind the fixture and end the speculative rollout."""
         self.restore(root)
         self.speculating = False
 
-    def step(self, action):
-        assert not self.ended and action in self.obs["active_action_ids"]
+    def step(self, action: int) -> tuple[Observation, int, bool, bool, dict[str, object]]:
+        """Apply the fixture transition for the given action."""
+        assert not self.ended and action in cast(NDArray[np.int64], self.obs["active_action_ids"])
         self.actions.append(action)
         self.length += 1
         self.obs = {"active_action_ids": np.array([7]), "source": action}
@@ -43,19 +71,20 @@ class Battle:
 
 
 class SearchTest(unittest.TestCase):
-    def setUp(self):
-        self.rng = np.random.default_rng(7)
+    """Check action IDs, bootstrapping, and rewind behavior in one-ply search."""
 
-    def test_rewinds_terminal_and_truncated_branches_and_bootstraps_live_children(self):
+    def test_rewinds_terminal_and_truncated_branches_and_bootstraps_live_children(self) -> None:
+        """Only playable children contribute predicted values."""
         env = Battle()
-        calls = []
+        calls: list[list[object]] = []
 
-        def values(observations):
+        def values(observations: list[Observation]) -> list[int]:
             calls.append([obs["source"] for obs in observations])
             self.assertFalse(env.speculating)
             return [4]
 
-        result = search(env, [0.3, 0.2, 0.1, 0], values, self.rng, budget=3, discount=0.5, gumbel_scale=0)
+        rng = np.random.default_rng(7)
+        result = search(env, [0.3, 0.2, 0.1, 0], values, rng, budget=3, discount=0.5, gumbel_scale=0)
         self.assertEqual(env.actions, [101, 20, 99])
         self.assertEqual(env.length, 0)
         self.assertFalse(env.ended)
@@ -66,51 +95,56 @@ class SearchTest(unittest.TestCase):
         np.testing.assert_array_equal(result.action_ids, [101, 20, 99, 15])
         self.assertEqual(np.argmax(result.action_weights), 1)
         self.assertAlmostEqual(result.action_weights.sum(), 1)
-        self.assertGreater(result.action_weights[-1], 0)
+        self.assertGreater(cast(np.float64, result.action_weights[-1]), 0)
 
-    def test_gumbel_candidates_use_root_ids_not_flat_slots(self):
+    def test_gumbel_candidates_use_root_ids_not_flat_slots(self) -> None:
+        """Translate the chosen slot back to the legal action ID."""
         env = Battle()
-        rng = SimpleNamespace(gumbel=lambda size: np.array([0, 5, 0, 0]))
-        result = search(env, [3, 0, 1, 0], lambda obs: [0], rng, budget=1, discount=0.5)
+        result = search(env, [3, 0, 1, 0], lambda obs: [0], FixedNoise([0, 5, 0, 0]), budget=1, discount=0.5)
         self.assertEqual(env.actions, [20])
         self.assertEqual(result.action, 20)
 
-    def test_only_action_needs_no_simulation_or_inference(self):
+    def test_only_action_needs_no_simulation_or_inference(self) -> None:
+        """Return a one-hot target for a forced action without stepping."""
         env = Battle((20,))
-        result = search(env, [0], None, self.rng, budget=8, discount=0.5)
+        result = search(env, [0], None, np.random.default_rng(7), budget=8, discount=0.5)
         self.assertEqual(result.action, 20)
         self.assertEqual(result.evaluated_actions, 0)
         self.assertEqual(env.actions, [])
         np.testing.assert_array_equal(result.action_weights, [1])
 
-    def test_restores_on_step_error(self):
+    def test_restores_on_step_error(self) -> None:
+        """Rewind the battle even if a trial transition raises."""
         env = Battle()
-        # Battle.step will raise for the out-of-fixture action after mutating state.
         with self.assertRaises(KeyError):
-            search(env, [0, 0, 0, 1], None, self.rng, budget=1, discount=0.5, gumbel_scale=0)
+            search(env, [0, 0, 0, 1], None, np.random.default_rng(7), budget=1, discount=0.5, gumbel_scale=0)
         self.assertFalse(env.speculating)
         self.assertIs(env.obs, env.root)
         self.assertEqual(env.length, 0)
 
 
 class BatchingTest(unittest.TestCase):
-    def test_batches_value_requests_across_workers_and_routes_results(self):
-        def worker(pipe):
+    """Check batching and reply routing across waiting connections."""
+
+    def test_batches_value_requests_across_workers_and_routes_results(self) -> None:
+        """Combine requests and send each worker only its own ordered replies."""
+
+        def worker(pipe: PipeEndpoint) -> None:
             with pipe:
                 pipe.send(("done", pipe.recv()))
 
-        def predict(kind, batch):
+        def predict(kind: str, batch: list[Observation]) -> list[str]:
             calls.append((kind, batch))
-            return [s.upper() for s in batch]
+            return [cast(str, row["name"]).upper() for row in batch]
 
-        calls = []
-        workers = {}
-        threads = []
+        calls: list[tuple[str, list[Observation]]] = []
+        workers: dict[PipeEndpoint, BaseProcess] = {}
+        threads: list[Thread] = []
         for name in "ab":
             parent, child = Pipe()
-            child.send(("value", [f"{name}0", f"{name}1"]))
+            child.send(("value", [{"name": f"{name}0"}, {"name": f"{name}1"}]))
             threads.append(Thread(target=worker, args=(child,), daemon=True))
-            workers[parent] = None
+            workers[parent] = current_process()
         for thread in threads:
             thread.start()
         try:

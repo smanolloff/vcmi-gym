@@ -6,8 +6,8 @@ Run from the repository root with a v16 connector and VCMI build that support `B
 
 ```sh
 VCMIGYM_DEBUG=1 python -m vcmi_gym.rl.v16.gaz.train \
-  --config export/pdpytown-202610132149-config.json \
-  --weights export/pdpytown-202610132149-model-ppo.pt \
+  --config export/pdpspars-202610132318-config.json \
+  --weights export/pdpspars-202610132318-model-ppo.pt \
   --output-dir data/v16/gaz \
   --iterations 10 --games 8 --workers 4 \
   --simulations 16 --root-actions 8 --depth 8 --eval-games 4

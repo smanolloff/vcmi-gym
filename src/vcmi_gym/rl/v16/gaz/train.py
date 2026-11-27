@@ -1,30 +1,95 @@
 """Train a v16 GNN with two-sided Gumbel AlphaZero self-play."""
 
+from __future__ import annotations
+
 import argparse
 import json
 from collections import deque
 from copy import deepcopy
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
-import numpy as np
+from .actors import Sample, collect_games
+from .inference import GNNInference, Prediction
 
-from .actors import collect_games
-from .inference import GNNInference
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from ..gnn_model import GNNModel, Observation
+
 from .model import load_model, load_model_state
 from .tree import SearchConfig
 
 
-def load_training_model(args):
-    config = json.loads(Path(args.config).read_text())
+class _TrainingArgs(Protocol):
+    config: Path
+    weights: Path | None
+    resume: Path | None
+    output_dir: Path
+    device: str
+    iterations: int
+    games: int
+    workers: int
+    simulations: int
+    root_actions: int
+    depth: int
+    gumbel_scale: float
+    max_moves: int
+    updates: int
+    train_batch: int
+    replay_size: int
+    learning_rate: float
+    inference_batch: int
+    batch_wait_ms: float
+    torch_threads: int
+    eval_games: int
+    env_index: int
+    map: str | None
+    seed: int
+
+
+class _EnvConfig(TypedDict):
+    kwargs: dict[str, object]
+
+
+class _TrainConfig(TypedDict, total=False):
+    env: _EnvConfig
+    env_metas: list[_EnvConfig]
+
+
+class _Config(TypedDict):
+    model: dict[str, object]
+    train: _TrainConfig
+
+
+class _Checkpoint(TypedDict):
+    model: dict[str, Tensor]
+    optimizer: dict[str, object]
+    rng: dict[str, object]
+    iteration: int
+
+
+class _BatchOptions(TypedDict):
+    max_batch: int
+    batch_wait: float
+    max_moves: int
+
+
+def load_training_model(args: _TrainingArgs) -> tuple[GNNModel, dict[str, object]]:
+    """Load the GNN and battle settings for the selected training environment."""
+    config = cast(_Config, json.loads(Path(args.config).read_text()))
     train = config["train"]
     if "env_metas" in train:
         env_kwargs = dict(train["env_metas"][args.env_index]["kwargs"])
     else:
         assert args.env_index == 0, "--env-index requires train.env_metas"
+        assert "env" in train, "Expected train.env or train.env_metas in the config"
         env_kwargs = dict(train["env"]["kwargs"])
-    model = load_model(config["model"], env_kwargs["ignored_edges"], args.device, args.weights)
+    ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
+    model = load_model(config["model"], ignored_edges, args.device, args.weights)
     env_kwargs.pop("opponent", None)
     env_kwargs.update(vcmi_stats_mode="disabled", render_each_step=False)
     if args.map:
@@ -32,7 +97,8 @@ def load_training_model(args):
     return model, env_kwargs
 
 
-def atomic_save(state, path):
+def atomic_save(state: object, path: Path) -> None:
+    """Replace a checkpoint only after its replacement has been written."""
     import torch
 
     tmp = path.with_suffix(".tmp")
@@ -40,22 +106,24 @@ def atomic_save(state, path):
     tmp.replace(path)
 
 
-def train(args):
+def train(args: _TrainingArgs) -> None:
+    """Alternate self-play and learner updates, saving after each iteration."""
+    import numpy as np
     import torch
 
     from .learning import learn
 
     torch.set_num_threads(args.torch_threads)
-    torch.manual_seed(args.seed)
+    torch.manual_seed(args.seed)  # pyright: ignore[reportUnknownMemberType]
     rng = np.random.default_rng(args.seed)
     model, env_kwargs = load_training_model(args)
     inference = GNNInference(model, args.device)
     baseline = GNNInference(deepcopy(model), args.device) if args.eval_games else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    replay = deque(maxlen=args.replay_size)
+    replay: deque[Sample] = deque(maxlen=args.replay_size)
     start_iteration = 0
     if args.resume:
-        saved = torch.load(args.resume, weights_only=True, map_location="cpu")
+        saved = cast(_Checkpoint, torch.load(args.resume, weights_only=True, map_location="cpu"))
         load_model_state(model, saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         rng.bit_generator.state = saved["rng"]
@@ -63,10 +131,17 @@ def train(args):
 
     config = SearchConfig(args.simulations, args.root_actions, args.depth, args.gumbel_scale)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    batch_kwargs = dict(max_batch=args.inference_batch, batch_wait=args.batch_wait_ms / 1000, max_moves=args.max_moves)
+    batch_kwargs: _BatchOptions = {
+        "max_batch": args.inference_batch,
+        "batch_wait": args.batch_wait_ms / 1000,
+        "max_moves": args.max_moves,
+    }
 
-    def arena_predict(kind, observations):
-        return baseline("policy", observations) if kind == "baseline" else inference(kind, observations)
+    def arena_predict(kind: str, observations: list[Observation]) -> Prediction:
+        if kind == "baseline":
+            assert baseline is not None
+            return baseline("policy", observations)
+        return inference(kind, observations)
 
     for iteration in range(start_iteration + 1, start_iteration + args.iterations + 1):
         start = perf_counter()
@@ -86,10 +161,20 @@ def train(args):
         state = model.state_dict()
         atomic_save(state, args.output_dir / "latest.pt")
         atomic_save(
-            dict(iteration=iteration, model=state, optimizer=optimizer.state_dict(), rng=rng.bit_generator.state),
+            {
+                "iteration": iteration,
+                "model": state,
+                "optimizer": optimizer.state_dict(),
+                "rng": rng.bit_generator.state,
+            },
             args.output_dir / "trainer.pt",
         )
-        metrics = dict(iteration=iteration, selfplay=collection, learner=update, replay_size=len(replay))
+        metrics: dict[str, object] = {
+            "iteration": iteration,
+            "selfplay": collection,
+            "learner": update,
+            "replay_size": len(replay),
+        }
         if baseline is not None:
             eval_args = dict(env_kwargs, seed=args.seed + 1_000_000)
             eval_config = replace(config, gumbel_scale=0.0)
@@ -108,11 +193,14 @@ def train(args):
         print(json.dumps(metrics, sort_keys=True), flush=True)
 
 
-def main():
+def main() -> None:
+    """Parse and validate training options before starting self-play."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, help="v16 model and battle config JSON")
-    parser.add_argument("--weights", help="initial GNN state dict; omit for random initialization")
-    parser.add_argument("--resume", help="trainer.pt with model, optimizer, and iteration (replay starts empty)")
+    parser.add_argument("--config", type=Path, required=True, help="v16 model and battle config JSON")
+    parser.add_argument("--weights", type=Path, help="initial GNN state dict; omit for random initialization")
+    parser.add_argument(
+        "--resume", type=Path, help="trainer.pt with model, optimizer, and iteration (replay starts empty)"
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
 
     parser.add_argument("--device", default="cpu")
@@ -135,7 +223,7 @@ def main():
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
     parser.add_argument("--seed", type=int, default=1)
-    args = parser.parse_args()
+    args = cast(_TrainingArgs, cast(object, parser.parse_args()))
     positive = (
         args.iterations,
         args.workers,
@@ -154,7 +242,7 @@ def main():
     if min(args.max_moves, args.eval_games, args.env_index) < 0 or args.eval_games % 2:
         parser.error("max-moves and env-index must be nonnegative, and eval-games must be nonnegative and even")
     if (
-        not all(np.isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.learning_rate))
+        not all(isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.learning_rate))
         or not args.learning_rate
     ):
         parser.error("require finite nonnegative batch wait and Gumbel scale, and positive learning rate")
