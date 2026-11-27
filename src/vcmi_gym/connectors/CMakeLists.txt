@@ -7,7 +7,7 @@ set(CMAKE_MODULE_PATH ${CMAKE_HOME_DIRECTORY}/cmake_modules)
 set(Python_VIRTUALENV FIRST)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(VCMI_DIR "${CMAKE_SOURCE_DIR}/../../vcmi")
+set(VCMI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../vcmi")
 
 # find_package(pybind11 REQUIRED)
 add_subdirectory(pybind11)

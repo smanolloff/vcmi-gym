@@ -181,7 +181,7 @@ function download_model() {
 #
 function prepare_arena() {
     download_model "$@" || return 1
-    sed -i "/^[[:space:]]*players=(/{n;s|.*|    data/v15/$2-model-$1.pt|;}" vcmi_gym/tools/arena.sh
+    sed -i "/^[[:space:]]*players=(/{n;s|.*|    data/v15/$2-model-$1.pt|;}" src/vcmi_gym/tools/arena.sh
 
     for checkpoint in attacker-nkjrmrsq-202509291846 defender-tukbajrv-202509241418; do
         local f=$checkpoint-stochastic.onnx
@@ -332,7 +332,7 @@ USAGE
         return 1
     fi
 
-    local basecmd="python -m rl.v15.${algo}_gnn"
+    local basecmd="python -m vcmi_gym.rl.v15.${algo}_gnn"
     local newcmd="$basecmd --run-id $run_id $rest"
 
     # Resuming does not use any args except -f and (optionally) --dry-run

@@ -119,8 +119,8 @@ EOF
         else
             echo "vcmi-gym is NOT up to date"
             git pull --recurse-submodules
+            python -m pip install --no-deps -e .
             make vastai-rebuild
-            make vastai-build-connector
         fi
     fi
 }

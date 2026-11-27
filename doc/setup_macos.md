@@ -38,7 +38,7 @@ $ source .venv/bin/activate
 > python virtual env will be indicated with a `(.venv) $` prompt.
 
 ```bash
-(.venv)$ pip install -r requirements-cpu.txt
+(.venv)$ make pip-install
 ```
 
 ### Build VCMI
@@ -50,19 +50,19 @@ Please follow the instructions in [this guide](https://github.com/smanolloff/vcm
 These libraries are the "link" between the gym env and VCMI itself.
 
 ```bash
-$ cd "$VCMIGYM/vcmi_gym/connectors"
+$ cd "$VCMIGYM/src/vcmi_gym/connectors"
 $ conan install . \
             --output-folder=conan-generated-debug \
             --build=missing \
-            --profile=../../vcmi/dependencies/conan_profiles/macos-arm \
-            --profile=../../vcmi/dependencies/conan_profiles/base/apple-system \
+            --profile=../../../vcmi/dependencies/conan_profiles/macos-arm \
+            --profile=../../../vcmi/dependencies/conan_profiles/base/apple-system \
             -s "&:build_type=Debug"
 
 $ conan install . \
             --output-folder=conan-generated \
             --build=missing \
-            --profile=../../vcmi/dependencies/conan_profiles/macos-arm \
-            --profile=../../vcmi/dependencies/conan_profiles/base/apple-system \
+            --profile=../../../vcmi/dependencies/conan_profiles/macos-arm \
+            --profile=../../../vcmi/dependencies/conan_profiles/base/apple-system \
             -s "&:build_type=Release"
 
 $ cmake --preset vcmigym-rel

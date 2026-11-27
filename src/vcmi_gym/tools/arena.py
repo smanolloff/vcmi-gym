@@ -22,15 +22,15 @@ from datetime import datetime
 
 import torch
 
-from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
-from rl.v15.ppo_gnn import (
+from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
+from vcmi_gym.rl.v15.dual_vec_env import DualVecEnv, EnvMeta
+from vcmi_gym.rl.v15.ppo_gnn import (
     ModelLoader,
     eval_model,
 )
-from rl.v15.ppo_gnn import (
+from vcmi_gym.rl.v15.ppo_gnn import (
     PPOModel as player_Model,
 )
-from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
 
 OLD_TO_NEW_EDGE_MODULE_NAMES = {
     "<Global___Has___Action>": "<Global___To___Action>",

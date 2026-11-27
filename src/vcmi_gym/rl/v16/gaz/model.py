@@ -4,8 +4,8 @@
 def load_model(config, ignored_edges, device, weights=None):
     import torch
 
-    from rl.v15.gnn_model import GNNModel
     from vcmi_gym.envs.v16 import VcmiEnv
+    from vcmi_gym.rl.v15.gnn_model import GNNModel
 
     model = GNNModel(VcmiEnv.node_types(), VcmiEnv.filtered_edge_types(ignored_edges), config)
     if weights is not None:

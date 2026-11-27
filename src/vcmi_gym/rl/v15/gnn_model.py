@@ -558,7 +558,7 @@ class GNNModel(nn.Module):
 
 
 if __name__ == "__main__":
-    from rl.v15.dual_vec_env import DualVecEnv
+    from vcmi_gym.rl.v15.dual_vec_env import DualVecEnv
 
     # venv = DualVecEnv(num_envs_stupidai=2, env_kwargs=dict(mapname="gym/generated/4096/4x1024.vmap", random_heroes=1))
     venv = DualVecEnv(num_envs_stupidai=2, env_kwargs=dict(mapname="gym/A1.vmap"))

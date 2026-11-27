@@ -14,8 +14,8 @@
 /wandb
 
 /misc/vastai/.env
-/vcmi_gym/connectors/build
-/vcmi_gym/connectors/rel
-/vcmi_gym/connectors/conan-generated
-/vcmi_gym/connectors/conan-generated-debug
+/src/vcmi_gym/connectors/build
+/src/vcmi_gym/connectors/rel
+/src/vcmi_gym/connectors/conan-generated
+/src/vcmi_gym/connectors/conan-generated-debug
 /export/

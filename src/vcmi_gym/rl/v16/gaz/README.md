@@ -5,7 +5,7 @@
 Run from the repository root with a v16 connector and VCMI build that support `BattleSession`. Use `VCMIGYM_DEBUG=1` if only the debug connector has `connect_battle`.
 
 ```sh
-VCMIGYM_DEBUG=1 python -m rl.v16.gaz.train \
+VCMIGYM_DEBUG=1 python -m vcmi_gym.rl.v16.gaz.train \
   --config export/pdpytown-202610132149-config.json \
   --weights export/pdpytown-202610132149-model-ppo.pt \
   --output-dir data/v16/gaz \
@@ -27,7 +27,7 @@ This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, no
 From the repository root, with the v16 connector and training dependencies installed:
 
 ```sh
-python -m rl.v16.gaz.benchmark \
+python -m vcmi_gym.rl.v16.gaz.benchmark \
   --config /path/to/config.json --weights /path/to/model-ppo.pt \
   --episodes 4 --workers 1 --budget 8
 ```

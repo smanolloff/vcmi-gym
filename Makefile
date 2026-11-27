@@ -49,6 +49,7 @@ pip-compile:
 pip-install: _require-python-venv
 pip-install:
 	pip install -r requirements/requirements-torch-$(TORCH).txt
+	pip install --no-deps -e .
 
 format: _require-python-venv ## Automatically reformat code and fix warnings if possible
 	ruff format
@@ -60,40 +61,36 @@ lint: _require-python-venv ## Check code for warnings
 	basedpyright
 
 build-connector:
-	cd vcmi_gym/connectors/ \
+	cd src/vcmi_gym/connectors/ \
 	&& cmake --preset vcmigym-rel \
-	&& cmake --build rel -- -j8 \
-	&& cd ../../
+	&& cmake --build rel -- -j8
 
 build-connector-debug:
-	cd vcmi_gym/connectors/ \
+	cd src/vcmi_gym/connectors/ \
 	&& cmake --preset vcmigym-build \
-	&& cmake --build build -- -j8 \
-	&& cd ../../
+	&& cmake --build build -- -j8
 
 vastai-build-connector:
-	cd vcmi_gym/connectors/ \
+	cd src/vcmi_gym/connectors/ \
 	&& cmake -S . -B rel -Wno-dev \
 		-D CMAKE_BUILD_TYPE=Release \
 		-D CMAKE_EXPORT_COMPILE_COMMANDS=0 \
 	&& cmake --build rel/ -- -j$$(nproc)
 
 vastai-rebuild:
-	cd vcmi/ \
-	&& cmake --build rel/ -- -j$$(nproc) \
-	&& cd ../vcmi_gym/connectors \
-	&& cmake --build rel/ -- -j$$(nproc)
+	cmake --build vcmi/rel -- -j$$(nproc)
+	$(MAKE) vastai-build-connector
 
 # XXX: remove this once models trained on edges with typos are no longer used
 # XXX: these commands work only with GNU sed
 edge-typos:
 	sed -i'' -e 's/"Global", "To", "Action"/"Global", "Has", "Action"/' \
 		-e 's/"Unit", "Has", "Action"/"Unit", "By", "Action"/' \
-		rl/v15/dual_vec_env.py
+		src/vcmi_gym/rl/v15/dual_vec_env.py
 
 	sed -i'' -e 's/"<Global___Has___Action>": "<Global___To___Action>"/"<Global___To___Action>": "<Global___Has___Action>"/' \
 		-e 's/"<Unit___By___Action>": "<Unit___Has___Action>"/"<Unit___Has___Action>": "<Unit___By___Action>"/' \
-		rl/v15/{ppo,dna}_gnn.py
+		src/vcmi_gym/rl/v15/{ppo,dna}_gnn.py
 
 	cd vcmi
 	sed -i'' -e '/EdgeType{/,/},/{/EDGE_GLOBAL_TO_ACTION/{n;s/"To"/"Has"/;};}' \

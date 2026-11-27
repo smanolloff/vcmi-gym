@@ -17,7 +17,7 @@ from vcmi_gym.envs.v15.pyconnector import (
     NODE_TYPES,
     EDGE_TYPES,
 )
-from rl.v15.gnn_model import to_hdata_list, add_action_active_local_ids
+from vcmi_gym.rl.v15.gnn_model import to_hdata_list, add_action_active_local_ids
 
 from abc import ABC, abstractmethod
 
@@ -810,7 +810,7 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
 
 def main():
     import json
-    from rl.v15.gnn_model import GNNModel
+    from vcmi_gym.rl.v15.gnn_model import GNNModel
 
     class TestPPOModel(torch.nn.Module):
         def __init__(self, node_types, edge_types, config, device):

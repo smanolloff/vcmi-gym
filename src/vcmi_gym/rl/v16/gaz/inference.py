@@ -18,14 +18,14 @@ def graph_batch(observations, device):
     import torch
     from torch_geometric.data import Batch
 
-    from rl.v15.gnn_model import to_hdata_list
+    from vcmi_gym.rl.v15.gnn_model import to_hdata_list
 
     graphs = to_hdata_list(observations, torch.zeros(len(observations), dtype=torch.bool))
     return Batch.from_data_list(graphs).to(device)
 
 
 def policy_value(model, batch):
-    from rl.v15.gnn_model import add_action_active_local_ids
+    from vcmi_gym.rl.v15.gnn_model import add_action_active_local_ids
 
     add_action_active_local_ids(batch)
     rows, values = model.forward_policy_value(batch)
@@ -40,7 +40,7 @@ class GNNInference:
     def __call__(self, kind, observations):
         import torch
 
-        from rl.v15.gnn_model import add_action_active_local_ids
+        from vcmi_gym.rl.v15.gnn_model import add_action_active_local_ids
 
         with torch.inference_mode():
             batch = graph_batch(observations, self.device)

@@ -54,7 +54,7 @@ function check() {
   #   0   command finished
   #   124 command timed out
   #   other = command failed
-  command="python -m rl.v15.ppo_gnn --dry-run --max-rollouts $N_ROLLOUTS --skip-eval -f data/v15/$CHECKPOINT-config.json"
+  command="python -m vcmi_gym.rl.v15.ppo_gnn --dry-run --max-rollouts $N_ROLLOUTS --skip-eval -f data/v15/$CHECKPOINT-config.json"
   date
   # Temporary disable -e to capture non-0 exit statuses without aborting
   set +e

@@ -21,7 +21,7 @@ Please follow the instructions in [this guide](https://github.com/smanolloff/vcm
 Custom-made libraries that "connect" VCMI with the gym env:
 
 ```bash
-$ cd "$VCMIGYM/vcmi_gym/connectors"
+$ cd "$VCMIGYM/src/vcmi_gym/connectors"
 # TODO: libboost-all-dev has libgfortran5 dependency
 #       ...which creeps as a libtorch dependency during libtorch builds
 #       must find a less-generic boost package to install

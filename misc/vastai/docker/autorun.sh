@@ -39,8 +39,8 @@ else
     # XXX: no setting label to "$autorun" as the RL algo will set it
     # There is a race condition, but not a critical one
     tag=$(RUN_ID=$autorun python -c '
-from rl.v15.util.persistence import find_latest_tag
-from rl.v15.util.structured_logger import StructuredLogger
+from vcmi_gym.rl.v15.util.persistence import find_latest_tag
+from vcmi_gym.rl.v15.util.structured_logger import StructuredLogger
 import datetime as dt
 import os
 tag, _ts = find_latest_tag(

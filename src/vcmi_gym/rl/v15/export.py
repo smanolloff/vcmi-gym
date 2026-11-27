@@ -76,18 +76,18 @@ def _ensure_supported_cfg(cfg):
     model_cfg = cfg["model"]
     conv_cls = model_cfg.get("gnn_conv_cls", "GENConv")
     if conv_cls != "GENConv":
-        raise NotImplementedError(f"rl.v15.export currently supports gnn_conv_cls='GENConv' only, got {conv_cls!r}")
+        raise NotImplementedError(f"vcmi_gym.rl.v15.export currently supports gnn_conv_cls='GENConv' only, got {conv_cls!r}")
 
     conv_kwargs = model_cfg.get("gnn_conv_kwargs", {})
     aggr = conv_kwargs.get("aggr", "softmax")
     if aggr != "softmax":
-        raise NotImplementedError(f"rl.v15.export currently supports GENConv aggr='softmax' only, got {aggr!r}")
+        raise NotImplementedError(f"vcmi_gym.rl.v15.export currently supports GENConv aggr='softmax' only, got {aggr!r}")
 
     if conv_kwargs.get("num_layers", 2) != 2:
-        raise NotImplementedError("rl.v15.export currently expects GENConv num_layers=2")
+        raise NotImplementedError("vcmi_gym.rl.v15.export currently expects GENConv num_layers=2")
 
     if conv_kwargs.get("norm", None) is not None:
-        raise NotImplementedError("rl.v15.export currently expects GENConv norm=None")
+        raise NotImplementedError("vcmi_gym.rl.v15.export currently expects GENConv norm=None")
 
 
 def edge_softmax_per_dst(scores: torch.Tensor, dst: torch.Tensor, num_nodes: int, t: torch.Tensor, eps: float = 1e-16):
@@ -135,7 +135,7 @@ def scatter_sum_per_dst(values: torch.Tensor, dst: torch.Tensor, num_nodes: int)
 
 
 class ExportableGENConv(nn.Module):
-    """Small ONNX-exportable subset of PyG GENConv used by rl.v15."""
+    """Small ONNX-exportable subset of PyG GENConv used by vcmi_gym.rl.v15."""
 
     def __init__(self, conv):
         super().__init__()
@@ -173,7 +173,7 @@ class ExportableGENConv(nn.Module):
 
 
 class ExportableGNNBlock(nn.Module):
-    """Fixed-schema wrapper around rl.v15.gnn_model.GNNBlock."""
+    """Fixed-schema wrapper around vcmi_gym.rl.v15.gnn_model.GNNBlock."""
 
     def __init__(self, src_block):
         super().__init__()
@@ -557,7 +557,7 @@ def _default_paths(prefix, src_dir):
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Export an rl.v15.ppo_gnn GNNModel policy to ONNX")
+    parser = argparse.ArgumentParser(description="Export an vcmi_gym.rl.v15.ppo_gnn GNNModel policy to ONNX")
     parser.add_argument("prefix", nargs="?", help="model prefix; reads ./export/<prefix>-config.json and ./export/<prefix>-model-ppo.pt")
     parser.add_argument("--config", help="path to config JSON")
     parser.add_argument("--weights", help="path to PPO weights file")
