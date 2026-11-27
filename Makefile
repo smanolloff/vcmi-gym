@@ -1,27 +1,40 @@
-SHELL := bash
-.ONESHELL:
-.SHELLFLAGS := -euxo pipefail -c
+SHELL := /bin/bash -xeu
+.SILENT:
+.DEFAULT_GOAL = help
 
-help:
-	@echo "Tasks:"
-	@grep -E '^[a-zA-Z][a-zA-Z0-9_.-]*:.*?' $(MAKEFILE_LIST) \
-		| awk -F':' '{printf "  \033[36m%-20s\033[0m\n", $$1}' \
-		| uniq
+.PHONY: help _require-python-venv _ensure-pip-tools
+.PHONY: create-venv
+.PHONY: dependencies dependencies-update install
+.PHONY: format lint test
 
-_require-pip-tools:
-	which pip-compile || pip install pip-tools
+help: ## Show this help
+	echo "Tasks:"
+	awk '/^[a-zA-Z][a-zA-Z0-9_.-]*:/ { \
+		  target = $$0; sub(/:.*/, "", target); \
+		  description = ""; \
+		  if (match($$0, /##[[:space:]]*/)) \
+		    description = substr($$0, RSTART + RLENGTH); \
+		  printf "  \033[36m%-20s\033[0m %s\n", target, description; \
+		}' $(MAKEFILE_LIST)
 
 _require-python-venv:
-	test -n "$${VIRTUAL_ENV:-}" -o -n "$${CONDA_PREFIX:-}"
+	$(if $(or $(VIRTUAL_ENV),$(CONDA_PREFIX)),,\
+		$(error Target must be run in a virtual environment))
 
-# XXX: VastAI containers should have those according to the image used.
+_ensure-pip-tools:
+	which pip-compile || pip install pip-tools
+
+create-venv: ## Create a virtual environment
+	python3.12 -m venv .venv
+
+# XXX: VastAI containers should have those env vars set according to the image used.
 # (e.g. image "vastai/pytorch:cuda-12.8.1-auto" will have PYTORCH_BACKEND=cu128)
 # The CPU default is a fallback for local development.
 PYTORCH_VERSION ?= 2.12.1
 PYTORCH_BACKEND ?= cpu
 TORCH = $(PYTORCH_VERSION)+$(PYTORCH_BACKEND)
 
-pip-compile: _require-pip-tools
+pip-compile: _ensure-pip-tools
 pip-compile: _require-python-venv
 pip-compile:
 	pip-compile \
@@ -36,6 +49,15 @@ pip-compile:
 pip-install: _require-python-venv
 pip-install:
 	pip install -r requirements/requirements-torch-$(TORCH).txt
+
+format: _require-python-venv ## Automatically reformat code and fix warnings if possible
+	ruff format
+	ruff check --fix
+
+lint: _require-python-venv ## Check code for warnings
+	ruff format --check
+	ruff check
+	basedpyright
 
 build-connector:
 	cd vcmi_gym/connectors/ \
@@ -80,5 +102,3 @@ edge-typos:
 	cmake --build rel -t MMAI/fast -- -j8
 	cd ..
 	$(MAKE) vastai-build-connector
-
-# download-onnx: use prepare_arena() bash function instead

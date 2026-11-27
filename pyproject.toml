@@ -1,0 +1,83 @@
+[project]
+name = "vcmi-gym"
+version = "0.0.1"
+requires-python = ">=3.12,<3.13"
+
+# =============================================
+# Building
+# =============================================
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where   = ["src"]
+include = ["vcmi-gym*"]
+exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
+
+# [tool.setuptools.package-data]
+# vcmi-gym = [
+#     "py.typed",
+# ]
+
+# =============================================
+# Linting
+# =============================================
+
+[tool.ruff]
+line-length = 88
+extend-exclude = ["data", "export", "notes", "tmp", "vcmi", "wandb"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # Pyflakes
+    "W",    # pycodestyle warnings
+    "B",    # bugbear
+    "C4",   # comprehensions
+    "D",    # pydocstyle
+    "FIX",  # fixme
+    "I",    # import sorting
+    "N",    # pep8-naming
+    "SIM",  # simplify
+    "RUF",  # Ruff-specific checks, including mutable class attributes
+]
+ignore = [
+    # "code"  # ignore reason
+    "D100",  # class/method/function docs are sufficient
+    "D104",  # class/method/function docs are sufficient
+    "D105",  # well-known magic methods are usually self-explanatory
+    "D107",  # __init__ does not usually need docstrings
+    "D203",  # Content is visually separated by the """, no need for a blank line
+    "D212",  # Multiline docstrings look better when started on a new line
+    "D401",  # Imperative docstrings don't always sound better, especially for classes
+    "D405",  # All-caps (e.g. IMPORTANT) is sometimes useful to attract more attention
+    "D413",  # Content is visually separated by the """, no need for a blank line
+    "N803",  # Upper-case vars are often used in our domain (e.g. T for timesteps)
+    "N806",  # Upper-case vars are often used in our domain (e.g. T for timesteps)
+    "RUF023",  # __slots__ may be sorted by e.g. importance
+    "SIM108",  # Python's "ternary" often looks worse
+    "SIM118",  # .keys() is preferred: it clearly communicates the object's dict nature
+    "SIM300",  # False-positives when N803/N806 is disabled
+]
+
+[tool.ruff.lint.per-file-ignores]
+# "tests/**/*.py" = ["D101", "D102", "D103"]  # No docstrings required for test code
+
+[tool.basedpyright]
+reportUnusedCallResult = false
+reportImplicitStringConcatenation = false  # Long messages can wrap as adjacent literals.
+
+# exclude: avoids discovering and analyzing paths as project roots.
+# ignore: suppresses diagnostics if a path is nevertheless analyzed,
+#         usually because it was imported.
+# Rule of thumb: Keep generated, large, or irrelevant directories in exclude.
+# Add only imported third-party/generated paths to ignore when diagnostics leak through.
+exclude = [".venv", "data", "export", "notes", "tmp", "vcmi", "wandb"]
+ignore = [".venv", "data", "export", "notes", "tmp", "vcmi", "wandb"]
+
+# executionEnvironments = [
+#     # Calling private methods from tests is still a bad idea, but is sometimes necessary
+#     { root = "tests", extraPaths = ["src", "."], reportPrivateUsage = false },
+# ]

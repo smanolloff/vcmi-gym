@@ -19,20 +19,31 @@
 
 torch_geometric
 torch_scatter
-onnxruntime
-wandb
-vastai_sdk>=0.5.1
 gymnasium>=1.3.0
-pygit2
-boto3
-ipdb
 requests
 cmake<4
 conan>1
 
 #
-# export only
+# VastAI runners
 #
+wandb
+boto3
+pygit2
+vastai_sdk>=0.5.1
 
+#
+# Model export
+#
+onnxruntime
 #onnx
 #onnxscript
+
+#
+# Dev
+#
+pytest
+ruff
+basedpyright
+ipython
+ipdb

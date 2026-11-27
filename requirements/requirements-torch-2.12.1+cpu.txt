@@ -27,6 +27,8 @@ asttokens==3.0.1
     # via stack-data
 attrs==26.1.0
     # via aiohttp
+basedpyright==1.40.2
+    # via -r requirements/requirements.in
 borb==2.1.25
     # via vastai
 boto3==1.43.36
@@ -93,10 +95,14 @@ idna==3.18
     #   anyio
     #   requests
     #   yarl
+iniconfig==2.3.1
+    # via pytest
 ipdb==0.13.13
     # via -r requirements/requirements.in
 ipython==9.15.0
-    # via ipdb
+    # via
+    #   -r requirements/requirements.in
+    #   ipdb
 ipython-pygments-lexers==1.1.1
     # via ipython
 jedi==0.20.0
@@ -123,6 +129,8 @@ multidict==6.7.1
     # via
     #   aiohttp
     #   yarl
+nodejs-wheel-binaries==24.19.0
+    # via basedpyright
 numpy==2.5.0
     # via
     #   gymnasium
@@ -133,6 +141,7 @@ onnxruntime==1.29.0
 packaging==26.2
     # via
     #   onnxruntime
+    #   pytest
     #   wandb
 parso==0.8.7
     # via jedi
@@ -147,6 +156,8 @@ pillow==12.2.0
     #   vastai
 platformdirs==4.10.0
     # via wandb
+pluggy==1.7.0
+    # via pytest
 prompt-toolkit==3.0.52
     # via ipython
 propcache==0.5.2
@@ -184,11 +195,14 @@ pygments==2.20.0
     # via
     #   ipython
     #   ipython-pygments-lexers
+    #   pytest
     #   rich
 pyparsing==3.3.2
     # via
     #   torch-geometric
     #   vastai
+pytest==9.2.0
+    # via -r requirements/requirements.in
 python-barcode==0.16.1
     # via borb
 python-dateutil==2.9.0.post0
@@ -213,6 +227,8 @@ requests==2.34.2
     #   wandb
 rich==15.0.0
     # via vastai
+ruff==0.17.6
+    # via -r requirements/requirements.in
 s3transfer==0.19.0
     # via boto3
 sentry-sdk==2.63.0
