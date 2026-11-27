@@ -370,7 +370,7 @@ namespace Connector::V15::Thread {
             throw VCMIConnectorException("Cannot reset while a search session is active");
         if ((battleMode || rolloutRoot) && action_ >= 0 && isTerminal(state))
             throw VCMIConnectorException("Restore or reset before stepping a terminal battle");
-        if (id) {
+        if (id && action_ >= 0) {
             const auto & actions = extractSupplementaryData(state)->getGraph()->getActiveActionIds();
             if (std::ranges::find(actions, action_) == actions.end())
                 throw VCMIConnectorException("Illegal action ID for the current battle decision: " + std::to_string(action_));
@@ -540,7 +540,8 @@ namespace Connector::V15::Thread {
         std::unique_lock lock(m);
         LOGFMT("obtain lock%d: done", side);
 
-        if (battleMode) {
+        // ANSI rendering re-enters the model callback for the same decision, even at terminal.
+        if (battleMode && extractSupplementaryData(s)->getType() != S15::ISupplementaryData::Type::ANSI_RENDER) {
             const bool terminal = isTerminal(s);
             if (terminal && (terminalPublished || resettingBattle))
                 return MMAI::Schema::ACTION_RESET;
@@ -733,6 +734,15 @@ namespace Connector::V15::Thread {
     py::dict Connector::restoreBattle(const DecisionCheckpoint & checkpoint, bool finish) {
         rewind(battlePlayer(), checkpoint.snapshot, finish);
         return buildBattleDecision();
+    }
+
+    std::string Connector::renderBattle(uint64_t id) {
+        if (getState(__func__, battlePlayer(), MMAI::Schema::ACTION_RENDER_ANSI, id) != ReturnCode::OK)
+            throw VCMIConnectorException("Did not receive the battle render");
+        const auto * sup = extractSupplementaryData(state);
+        if (sup->getType() != S15::ISupplementaryData::Type::ANSI_RENDER)
+            throw VCMIConnectorException("Expected an ANSI battle render");
+        return sup->getAnsiRender();
     }
 
     py::dict Connector::resetBattle() {

@@ -118,6 +118,7 @@ namespace Connector::V15 {
             .def("checkpoint_battle", &Thread::Connector::checkpointBattle)
             .def("restore_battle", &Thread::Connector::restoreBattle, py::arg("checkpoint"), py::arg("finish") = false)
             .def("reset_battle", &Thread::Connector::resetBattle)
+            .def("render_battle", &Thread::Connector::renderBattle)
             .def("render", &Thread::Connector::render)
             .def("getLogs", &Thread::Connector::getLogs);
 

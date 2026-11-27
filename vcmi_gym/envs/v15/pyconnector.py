@@ -238,6 +238,9 @@ class PyConnector():
     def reset_battle(self):
         return self._connector.reset_battle()
 
+    def render_battle(self, decision_id):
+        return self._connector.render_battle(decision_id)
+
     @tracelog
     def connect_as(self, perspective):
         try:

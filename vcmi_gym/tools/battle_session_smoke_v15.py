@@ -47,6 +47,8 @@ def run(mapname):
         controllers=policies, mapname=mapname, seed=1, vcmi_timeout=8, boot_timeout=12, user_timeout=20,
     )
     initial = session.reset()
+    rendered = session.render()
+    assert rendered.strip() and session.render() == rendered
     root = session.checkpoint()
     root_policies = {player: policy.checkpoint() for player, policy in policies.items()}
     first_action = policies[initial.player].act(initial.observation)
@@ -77,6 +79,7 @@ def run(mapname):
 
     from_other = session.restore(other_checkpoint)
     assert from_other.player == other.player
+    assert session.render().strip()
     assert {player: policy.checkpoint() for player, policy in policies.items()} == other_policies
     assert_observation(from_other.observation, other.observation)
     repeated = session.step(from_other.id, policies[from_other.player].act(from_other.observation))
@@ -98,10 +101,12 @@ def run(mapname):
     assert_observation(session.step(restored.id, first_action).observation, first_next.observation)
 
     play_to_terminal(session, policies)
+    assert session.render().strip()
     assert_observation(session.restore(root).observation, initial.observation)
     committed = session.end_search(root)
     assert_observation(session.step(committed.id, first_action).observation, first_next.observation)
     play_to_terminal(session, policies)
+    assert session.render().strip()
     assert not session.reset().terminal
 
     turns_before = {player: policy.turns for player, policy in policies.items()}

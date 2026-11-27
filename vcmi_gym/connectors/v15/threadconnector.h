@@ -298,6 +298,7 @@ namespace Connector::V15::Thread {
         DecisionCheckpoint checkpointBattle(uint64_t id);
         py::dict restoreBattle(const DecisionCheckpoint & checkpoint, bool finish);
         py::dict resetBattle();
+        std::string renderBattle(uint64_t id);
         std::tuple<int, const std::string> render(int side);
         void shutdown();
         std::vector<std::string> getLogs();

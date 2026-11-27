@@ -94,5 +94,9 @@ class BattleSession:
         self._search = self._root = None
         return self._publish(decision)
 
+    def render(self) -> str:
+        """Return the current battle as ANSI text without consuming the decision."""
+        return self._connector.render_battle(self.decision.id)
+
     def close(self) -> None:
         self._env.close()
