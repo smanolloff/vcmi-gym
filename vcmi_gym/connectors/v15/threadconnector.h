@@ -23,6 +23,7 @@
 #include <deque>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <variant>
 
 #include "ML/MLClient.h"
@@ -69,8 +70,8 @@ namespace Connector::V15::Thread {
             bool started = false;
         };
         std::array<std::shared_ptr<DecisionRequest>, 2> decisionRequests;
-        std::array<std::shared_ptr<const ML::DecisionCheckpoint>, 2> rolloutRoots;
-        DecisionReply requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> checkpoint = {});
+        std::shared_ptr<const ML::DecisionCheckpoint> rolloutRoot;
+        DecisionReply requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> checkpoint = {}, std::optional<uint64_t> id = {});
         void rewind(int side, const std::shared_ptr<const ML::DecisionCheckpoint> & checkpoint, bool finish);
         std::mutex m0;
         std::mutex m1;
@@ -79,6 +80,20 @@ namespace Connector::V15::Thread {
         std::condition_variable cond0;
         std::condition_variable cond1;
         std::condition_variable cond2;
+
+        std::atomic<bool> battleMode = false;
+        std::mutex battleMutex;
+        std::condition_variable battleCond;
+        uint64_t decisionID = 0;
+        bool terminalPublished = false;
+        bool resettingBattle = false;
+
+        std::mutex & decisionMutex(int side);
+        std::condition_variable & decisionCond(int side);
+        int parkedPlayer() const;
+        int battlePlayer() const;
+        bool isTerminal(const MMAI::Schema::IState * s);
+        py::dict buildBattleDecision();
 
         bool connectedClient0 = false;
         bool connectedClient1 = false;
@@ -114,7 +129,7 @@ namespace Connector::V15::Thread {
         const MMAI::Schema::V15::ISupplementaryData* extractSupplementaryData(const MMAI::Schema::IState *s);
 
         // essentially, all of .reset(), .render() and .step() are a form of getState
-        ReturnCode getState(const char* funcname, int side, int action);
+        ReturnCode getState(const char* funcname, int side, int action, std::optional<uint64_t> id = {});
 
         // XXX: cond_wait without a predicate is prone to race conditions
         // int cond_wait(
@@ -278,6 +293,11 @@ namespace Connector::V15::Thread {
         ServerCheckpoint captureServerCheckpoint(int side);
         DecisionCheckpoint checkpoint(int side);
         py::dict restore(int side, const DecisionCheckpoint & checkpoint, bool finish);
+        py::dict connectBattle();
+        py::dict stepBattle(uint64_t id, MMAI::Schema::Action action);
+        DecisionCheckpoint checkpointBattle(uint64_t id);
+        py::dict restoreBattle(const DecisionCheckpoint & checkpoint, bool finish);
+        py::dict resetBattle();
         std::tuple<int, const std::string> render(int side);
         void shutdown();
         std::vector<std::string> getLogs();

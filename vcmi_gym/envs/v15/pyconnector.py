@@ -223,6 +223,21 @@ class PyConnector():
                 print(msg)
             raise
 
+    def connect_battle(self):
+        return self._connector.connect_battle()
+
+    def step_battle(self, decision_id, action):
+        return self._connector.step_battle(decision_id, action)
+
+    def checkpoint_battle(self, decision_id):
+        return self._connector.checkpoint_battle(decision_id)
+
+    def restore_battle(self, checkpoint, *, finish=False):
+        return self._connector.restore_battle(checkpoint, finish)
+
+    def reset_battle(self):
+        return self._connector.reset_battle()
+
     @tracelog
     def connect_as(self, perspective):
         try:

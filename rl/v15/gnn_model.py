@@ -512,6 +512,10 @@ class GNNModel(nn.Module):
         b_action, b_logprob, b_entropy = self._forward_policy(gnn_out, hdata, b_action, deterministic)
         return b_action, b_logprob, b_entropy
 
+    def forward_action_logits(self, hdata):
+        """Return flat legal logits, graph indices, local action IDs, and graph count."""
+        return self._get_active_logits(self.gnn(hdata), hdata)
+
     def _forward_value(self, gnn_out):
         return self.value_head(gnn_out["Global"])
 

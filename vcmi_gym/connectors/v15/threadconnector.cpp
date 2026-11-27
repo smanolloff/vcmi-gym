@@ -305,28 +305,78 @@ namespace Connector::V15::Thread {
         );
     }
 
-    ReturnCode Connector::getState(const char* funcname, int side, MMAI::Schema::Action action_) {
+    std::mutex & Connector::decisionMutex(int side) {
+        return battleMode ? battleMutex : (side ? m1 : m0);
+    }
+
+    std::condition_variable & Connector::decisionCond(int side) {
+        return battleMode ? battleCond : (side ? cond1 : cond0);
+    }
+
+    int Connector::parkedPlayer() const {
+        switch (connstate.load()) {
+            case ConnectorState::AWAITING_ACTION_0: return 0;
+            case ConnectorState::AWAITING_ACTION_1: return 1;
+            default: return -1;
+        }
+    }
+
+    int Connector::battlePlayer() const {
+        if (!battleMode)
+            throw VCMIConnectorException("Connect in battle mode first");
+        const int player = parkedPlayer();
+        if (player < 0)
+            throw VCMIConnectorException("No battle decision is awaiting input");
+        return player;
+    }
+
+    bool Connector::isTerminal(const MMAI::Schema::IState * s) {
+        using Global = S15::Graph::NodeAttributes::Global;
+        const auto * graph = extractSupplementaryData(s)->getGraph();
+        const auto * global = graph->getNodes(S15::Graph::ElementType::NODE_GLOBAL).at(0);
+        return global->rawAttributes().at(EI(Global::BATTLE_WINNER)) != EI(S15::CombatResult::NONE);
+    }
+
+    py::dict Connector::buildBattleDecision() {
+        std::unique_lock lock(battleMutex);
+        const int perspective = battlePlayer();
+        const bool terminal = isTerminal(state);
+        const py::object player = terminal ? py::object(py::none()) : py::object(py::int_(perspective));
+        return py::dict(
+            py::arg("id") = decisionID,
+            py::arg("player") = player,
+            py::arg("perspective") = perspective,
+            py::arg("terminal") = terminal,
+            py::arg("observation") = buildObsDict(state)
+        );
+    }
+
+    ReturnCode Connector::getState(const char* funcname, int side, MMAI::Schema::Action action_, std::optional<uint64_t> id) {
         LOGFMT("%s called with side=%d", funcname % side);
 
         auto expstate = side ? ConnectorState::AWAITING_ACTION_1 : ConnectorState::AWAITING_ACTION_0;
-        auto &m = side ? m1 : m0;
-        auto &cond = side ? cond1 : cond0;
+        auto &m = decisionMutex(side);
+        auto &cond = decisionCond(side);
 
         LOGFMT("obtain lock%d", side);
         std::unique_lock lock(m);
         LOGFMT("obtain lock%d: done", side);
         ASSERT_STATE(funcname, expstate);
+        if (id && *id != decisionID)
+            throw VCMIConnectorException("Stale battle decision ID: " + std::to_string(*id));
         if (decisionRequests.at(side))
             throw VCMIConnectorException("Cannot submit an action during a checkpoint operation");
-        if (rolloutRoots.at(side) && action_ != MMAI::Schema::ACTION_RENDER_ANSI) {
-            if (action_ == MMAI::Schema::ACTION_RESET)
-                throw VCMIConnectorException("Cannot reset while a rollout is active");
-            using Global = S15::Graph::NodeAttributes::Global;
-            const auto * graph = extractSupplementaryData(state)->getGraph();
-            const auto * global = graph->getNodes(S15::Graph::ElementType::NODE_GLOBAL).at(0);
-            if (global->rawAttributes().at(EI(Global::BATTLE_WINNER)) != EI(S15::CombatResult::NONE))
-                throw VCMIConnectorException("Restore a checkpoint before stepping a terminal rollout");
+        if (rolloutRoot && action_ == MMAI::Schema::ACTION_RESET)
+            throw VCMIConnectorException("Cannot reset while a search session is active");
+        if ((battleMode || rolloutRoot) && action_ >= 0 && isTerminal(state))
+            throw VCMIConnectorException("Restore or reset before stepping a terminal battle");
+        if (id) {
+            const auto & actions = extractSupplementaryData(state)->getGraph()->getActiveActionIds();
+            if (std::ranges::find(actions, action_) == actions.end())
+                throw VCMIConnectorException("Illegal action ID for the current battle decision: " + std::to_string(action_));
         }
+        if (battleMode && action_ == MMAI::Schema::ACTION_RESET)
+            resettingBattle = true;
         if (action_ == MMAI::Schema::ACTION_REWIND)
             throw VCMIConnectorException("Invalid battle action");
 
@@ -337,9 +387,9 @@ namespace Connector::V15::Thread {
         connstate = ConnectorState::AWAITING_STATE;
 
         LOGFMT("cond%d.notify_one()", side);
-        cond.notify_one();
+        cond.notify_all();
 
-        std::function<bool()> pred = [this, expstate] { return connstate == expstate || _shutdown; };
+        std::function<bool()> pred = [this, expstate] { return (battleMode ? parkedPlayer() >= 0 : connstate == expstate) || _shutdown; };
 
         ReturnCode res;
 
@@ -370,11 +420,13 @@ namespace Connector::V15::Thread {
     }
 
     std::tuple<int, const py::dict> Connector::reset(int side) {
+        if (battleMode)
+            throw VCMIConnectorException("Use reset_battle in battle mode");
         SHUTDOWN_PYTHON_RETURN(buildObsDict(state)); // reuse last state if shutting down
         std::shared_ptr<const ML::DecisionCheckpoint> root;
         {
             std::unique_lock lock(side ? m1 : m0);
-            root = rolloutRoots.at(side);
+            root = rolloutRoot;
         }
         if (root)
             rewind(side, root, true);
@@ -385,6 +437,8 @@ namespace Connector::V15::Thread {
     }
 
     std::tuple<int, const py::dict> Connector::step(int side, MMAI::Schema::Action a) {
+        if (battleMode)
+            throw VCMIConnectorException("Use step_battle in battle mode");
         if (a == MMAI::Schema::ACTION_RESET)
             return reset(side);
         SHUTDOWN_PYTHON_RETURN(buildObsDict(state)); // reuse last state if shutting down
@@ -394,12 +448,12 @@ namespace Connector::V15::Thread {
         return {static_cast<int>(code), p_dict};
     }
 
-    Connector::DecisionReply Connector::requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> snapshot) {
+    Connector::DecisionReply Connector::requestDecision(int side, DecisionCommand command, std::shared_ptr<const ML::DecisionCheckpoint> snapshot, std::optional<uint64_t> id) {
         if (side != 0 && side != 1)
             throw VCMIConnectorException("Invalid checkpoint side");
 
-        auto &m = side ? m1 : m0;
-        auto &cond = side ? cond1 : cond0;
+        auto &m = decisionMutex(side);
+        auto &cond = decisionCond(side);
         auto &pending = decisionRequests.at(side);
         auto request = std::make_shared<DecisionRequest>();
         request->command = command;
@@ -408,6 +462,8 @@ namespace Connector::V15::Thread {
         {
             std::unique_lock lock(m);
             ASSERT_STATE(__func__, side ? ConnectorState::AWAITING_ACTION_1 : ConnectorState::AWAITING_ACTION_0);
+            if (id && *id != decisionID)
+                throw VCMIConnectorException("Stale battle decision ID: " + std::to_string(*id));
             if (_shutdown || pending)
                 throw VCMIConnectorException("Cannot run a checkpoint operation during shutdown or another operation");
             pending = request;
@@ -445,17 +501,19 @@ namespace Connector::V15::Thread {
     }
 
     py::dict Connector::restore(int side, const DecisionCheckpoint & checkpoint, bool finish) {
+        if (battleMode)
+            throw VCMIConnectorException("Use restore_battle in battle mode");
         rewind(side, checkpoint.snapshot, finish);
         return buildObsDict(state);
     }
 
     void Connector::rewind(int side, const std::shared_ptr<const ML::DecisionCheckpoint> & checkpoint, bool finish) {
         requestDecision(side, finish ? DecisionCommand::Finish : DecisionCommand::Restore, checkpoint);
-        auto &m = side ? m1 : m0;
-        auto &cond = side ? cond1 : cond0;
+        auto &m = decisionMutex(side);
+        auto &cond = decisionCond(side);
         auto expected = side ? ConnectorState::AWAITING_ACTION_1 : ConnectorState::AWAITING_ACTION_0;
         std::unique_lock lock(m);
-        std::function<bool()> ready = [this, expected] { return connstate == expected || _shutdown; };
+        std::function<bool()> ready = [this, expected] { return (battleMode ? parkedPlayer() >= 0 : connstate == expected) || _shutdown; };
         ReturnCode result;
         {
             py::gil_scoped_release release;
@@ -475,12 +533,21 @@ namespace Connector::V15::Thread {
 
         LOG("getAction called with side=" + std::to_string(side));
 
-        auto &m = side ? m1 : m0;
-        auto &cond = side ? cond1 : cond0;
+        auto &m = decisionMutex(side);
+        auto &cond = decisionCond(side);
 
         LOGFMT("obtain lock%d", side);
         std::unique_lock lock(m);
         LOGFMT("obtain lock%d: done", side);
+
+        if (battleMode) {
+            const bool terminal = isTerminal(s);
+            if (terminal && (terminalPublished || resettingBattle))
+                return MMAI::Schema::ACTION_RESET;
+            terminalPublished = terminal;
+            resettingBattle = false;
+            ++decisionID;
+        }
 
         if (connstate != ConnectorState::AWAITING_STATE)
             SET_ERROR(boost::str(boost::format("%s: Unexpected connector state: want: %d, have: %d") % __func__ % EI(ConnectorState::AWAITING_STATE) % EI(connstate)));
@@ -493,8 +560,8 @@ namespace Connector::V15::Thread {
             ? ConnectorState::AWAITING_ACTION_1
             : ConnectorState::AWAITING_ACTION_0;
 
-        LOGFMT("cond%d.notify_one()", side);
-        cond.notify_one();
+        LOGFMT("cond%d.notify_all()", side);
+        cond.notify_all();
 
         auto &pending = decisionRequests.at(side);
         std::function<bool()> pred = [this, &pending] { return connstate == ConnectorState::AWAITING_STATE || pending || _shutdown; };
@@ -521,7 +588,7 @@ namespace Connector::V15::Thread {
                         break;
                     case DecisionCommand::Restore:
                     case DecisionCommand::Finish:
-                        ML::restore_checkpoint(request->checkpoint, side, request->command == DecisionCommand::Finish);
+                        ML::restore_checkpoint(request->checkpoint, request->command == DecisionCommand::Finish);
                         break;
                 }
             } catch (const std::exception &) {
@@ -533,11 +600,10 @@ namespace Connector::V15::Thread {
                 request->reply.set_exception(failure);
                 continue;
             }
-            auto &root = rolloutRoots.at(side);
-            if (request->command == DecisionCommand::Capture && !root)
-                root = std::get<std::shared_ptr<const ML::DecisionCheckpoint>>(reply);
+            if (request->command == DecisionCommand::Capture && !rolloutRoot)
+                rolloutRoot = std::get<std::shared_ptr<const ML::DecisionCheckpoint>>(reply);
             if (request->command == DecisionCommand::Finish)
-                root.reset();
+                rolloutRoot.reset();
             if (rewind) {
                 state = nullptr;
                 connstate = ConnectorState::AWAITING_STATE;
@@ -582,6 +648,8 @@ namespace Connector::V15::Thread {
         LOG("obtain lock2");
         std::unique_lock lock2(m2);
         LOG("obtain lock2: done");
+        if (battleMode)
+            throw VCMIConnectorException("Cannot connect a single side in battle mode");
 
         if (side) {
             if (connectedClient1)
@@ -625,6 +693,60 @@ namespace Connector::V15::Thread {
         LOGFMT("release lock%d (return)", side);
         LOG("return p_dict");
         return {static_cast<int>(res), py_dict};
+    }
+
+    py::dict Connector::connectBattle() {
+        {
+            std::unique_lock lock(m2);
+            if (connectedClient0 || connectedClient1 || red != "MMAI_USER" || blue != "MMAI_USER")
+                throw VCMIConnectorException("Battle mode requires two unconnected Python-controlled players");
+            battleMode = true;
+            connectedClient0 = connectedClient1 = true;
+            cond2.notify_all();
+        }
+
+        ReturnCode result;
+        {
+            py::gil_scoped_release release;
+            std::unique_lock lock(battleMutex);
+            std::function<bool()> ready = [this] { return parkedPlayer() >= 0 || _shutdown; };
+            result = cond_wait(__func__, 2, battleCond, lock, bootTimeout, ready);
+        }
+        if (result != ReturnCode::OK)
+            throw VCMIConnectorException("Did not receive the first battle decision");
+        return buildBattleDecision();
+    }
+
+    py::dict Connector::stepBattle(uint64_t id, MMAI::Schema::Action action) {
+        if (action < 0)
+            throw VCMIConnectorException("Expected a legal battle action ID");
+        if (getState(__func__, battlePlayer(), action, id) != ReturnCode::OK)
+            throw VCMIConnectorException("Did not receive the next battle decision");
+        return buildBattleDecision();
+    }
+
+    DecisionCheckpoint Connector::checkpointBattle(uint64_t id) {
+        return DecisionCheckpoint(std::get<std::shared_ptr<const ML::DecisionCheckpoint>>(
+            requestDecision(battlePlayer(), DecisionCommand::Capture, {}, id)));
+    }
+
+    py::dict Connector::restoreBattle(const DecisionCheckpoint & checkpoint, bool finish) {
+        rewind(battlePlayer(), checkpoint.snapshot, finish);
+        return buildBattleDecision();
+    }
+
+    py::dict Connector::resetBattle() {
+        const int player = battlePlayer();
+        std::shared_ptr<const ML::DecisionCheckpoint> root;
+        {
+            std::unique_lock lock(battleMutex);
+            root = rolloutRoot;
+        }
+        if (root)
+            rewind(player, root, true);
+        if (getState(__func__, battlePlayer(), MMAI::Schema::ACTION_RESET) != ReturnCode::OK)
+            throw VCMIConnectorException("Did not receive a decision after resetting the battle");
+        return buildBattleDecision();
     }
 
     void Connector::start() {
