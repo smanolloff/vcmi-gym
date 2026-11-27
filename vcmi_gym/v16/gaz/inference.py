@@ -1,4 +1,4 @@
-"""Shared, bounded batches of ragged v15 GNN inputs."""
+"""Shared, bounded batches of ragged v16 GNN inputs."""
 
 from dataclasses import dataclass
 from multiprocessing.connection import wait
@@ -57,7 +57,7 @@ class GNNInference:
                 add_action_active_local_ids(batch)
                 logits, _, _, _ = self.policy_model.forward_action_logits(batch)
 
-            # v15 concatenates active action rows in observation order.
+            # v16 concatenates active action rows in observation order.
             ends = np.cumsum([len(obs["active_action_ids"]) for obs in observations])
             logits = logits.float().cpu().numpy()
             assert ends[-1] == len(logits), (ends[-1], len(logits))

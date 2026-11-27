@@ -6,7 +6,7 @@ import traceback
 
 import numpy as np
 
-from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
+from vcmi_gym.envs.v16.vcmi_env import VcmiEnv
 
 
 def assert_observation(actual, expected):
@@ -84,7 +84,7 @@ def run(mapname, model):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", default="gym/ml-mini.vmap")
-    parser.add_argument("--model", help="VCMI resource path to a v15 ONNX opponent")
+    parser.add_argument("--model", help="VCMI resource path to a v16 ONNX opponent")
     args = parser.parse_args()
     try:
         run(args.map, args.model)

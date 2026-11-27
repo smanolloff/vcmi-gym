@@ -4,10 +4,10 @@
 
 #include "threadconnector.h"
 
-namespace Connector::V15 {
+namespace Connector::V16 {
     namespace py = pybind11;
 
-    PYBIND11_MODULE(connector_v15, m) {
+    PYBIND11_MODULE(connector_v16, m) {
         py::class_<Thread::ServerCheckpoint>(m, "ServerCheckpoint");
         py::class_<Thread::DecisionCheckpoint>(m, "DecisionCheckpoint");
         py::class_<Thread::Connector, std::unique_ptr<Thread::Connector>>(m, "ThreadConnector")

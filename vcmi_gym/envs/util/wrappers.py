@@ -50,7 +50,7 @@ class LegacyObservationSpaceWrapper(gym.Wrapper):
 
 class BlankObservationSpaceWrapper(gym.Wrapper):
     """
-    Designed for env v15+ where the observation space has irregular shape
+    Designed for env v16+ where the observation space has irregular shape
     on each step and gymnasium's AsyncVectorEnv can't batch it, throwing an
     error.
     """

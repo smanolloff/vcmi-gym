@@ -1,4 +1,4 @@
-"""Benchmark the frozen v15 policy with and without checkpointed search."""
+"""Benchmark the frozen v16 policy with and without checkpointed search."""
 
 import argparse
 import json
@@ -28,7 +28,7 @@ class BattleStats:
 
 
 def run_battles(conn, env_kwargs, episodes, mode, search_kwargs):
-    from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
+    from vcmi_gym.envs.v16.vcmi_env import VcmiEnv
 
     stats = BattleStats()
     rng = np.random.default_rng(env_kwargs["seed"])
@@ -125,8 +125,8 @@ def benchmark(predict, env_kwargs, *, mode, episodes, workers, max_batch, batch_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, help="v15 training config JSON")
-    parser.add_argument("--weights", required=True, help="v15 PyTorch state dict")
+    parser.add_argument("--config", required=True, help="v16 training config JSON")
+    parser.add_argument("--weights", required=True, help="v16 PyTorch state dict")
     parser.add_argument("--model", choices=("ppo", "dna"), default="ppo")
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda or cpu")
     parser.add_argument("--torch-threads", type=int, default=1)

@@ -156,9 +156,9 @@ class VcmiEnv(gym.Env):
     ROLES = ["attacker", "defender"]
     OPPONENTS = ["StupidAI", "BattleAI", "VIPBot", "HARBot", "MMAI_MODEL", "MMAI_RANDOM", "OTHER_ENV"]
 
-    # Number of actions in v15 varies per observation => use large enough number
+    # Number of actions in v16 varies per observation => use large enough number
     ACTION_SPACE = gym.spaces.Discrete(9999)
-    ENV_VERSION = 15
+    ENV_VERSION = 16
 
     Global = Global
     Player = Player
@@ -212,7 +212,7 @@ class VcmiEnv(gym.Env):
         vcmi_loglevel_network: str = "error",
         vcmi_loglevel_stats: str = "error",
         vcmienv_loglevel: str = "WARN",
-        vcmienv_logtag: str = "VcmiEnv-v15",
+        vcmienv_logtag: str = "VcmiEnv-v16",
         role: str = "attacker",
         opponent: str = "StupidAI",
         opponent_model: Optional[str] = None,

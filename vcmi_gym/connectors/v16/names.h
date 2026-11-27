@@ -3,7 +3,7 @@
 #include "schema/v15/graph.h"
 #include "schema/v15/types.h"
 
-namespace Connector::V15::Names {
+namespace Connector::V16::Names {
     namespace S15 = MMAI::Schema::V15;
 
     std::string CombatResult(S15::CombatResult cr);

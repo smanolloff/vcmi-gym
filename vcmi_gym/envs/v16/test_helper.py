@@ -16,7 +16,7 @@
 
 from .decoder.other import HexAction
 
-# from vcmi_gym.envs.v15.test_helper import *; from vcmi_gym.envs.v15.vcmi_env import VcmiEnv; env = VcmiEnv(mapname="gym/generated/4096/4x1024.vmap", role="defender", town_chance=100); t = TestHelper(env)
+# from vcmi_gym.envs.v16.test_helper import *; from vcmi_gym.envs.v16.vcmi_env import VcmiEnv; env = VcmiEnv(mapname="gym/generated/4096/4x1024.vmap", role="defender", town_chance=100); t = TestHelper(env)
 
 AMOVE_TR = HexAction.AMOVE_TR
 AMOVE_R = HexAction.AMOVE_R

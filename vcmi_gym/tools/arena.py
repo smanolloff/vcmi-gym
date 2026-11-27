@@ -104,7 +104,7 @@ def parse_kv(text):
     return key, value
 
 
-def v15_env_kwargs(config):
+def v16_env_kwargs(config):
     train_config = config["train"]
     if "env" in train_config:
         return train_config["env"]["kwargs"]
@@ -171,24 +171,24 @@ if __name__ == "__main__":
     env_kwargs.update(args.envarg or {})
     dual_venv_kwargs = dict(env_kwargs=env_kwargs)
 
-    is_player_v15 = False
-    is_bot_v15 = False
+    is_player_v16 = False
+    is_bot_v16 = False
 
-    if player_cfg.get("version", None) == 15 or player_cfg["wandb_group"] == "v15":
+    if player_cfg.get("version", None) == 16 or player_cfg["wandb_group"] == "v16":
         from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
-        from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
+        from vcmi_gym.envs.v16.vcmi_env import VcmiEnv
 
-        player_env_kwargs = v15_env_kwargs(player_cfg)
+        player_env_kwargs = v16_env_kwargs(player_cfg)
         dual_venv_kwargs["env_kwargs"]["ignored_edges"] = player_env_kwargs["ignored_edges"]
 
         if any("model_policy." in k for k in pw.keys()):
-            print("[player] Using v15 (DNA) model")
+            print("[player] Using v16 (DNA) model")
             from rl.v15.dna_gnn import (
                 DNAModel as player_Model,
                 eval_model,
             )
         else:
-            print("[player] Using v15 (PPO) model")
+            print("[player] Using v16 (PPO) model")
             from rl.v15.ppo_gnn import (
                 PPOModel as player_Model,
                 eval_model,
@@ -205,7 +205,7 @@ if __name__ == "__main__":
             config=player_cfg["model"],
             device=DEVICE
         ).eval()
-        is_player_v15 = True
+        is_player_v16 = True
     else:
         from rl.algos.mppo_dna_gnn.mppo_dna_gnn import (
             DNAModel,
@@ -260,8 +260,8 @@ if __name__ == "__main__":
     player_model.eval()
 
     if args.player_role == "auto":
-        if is_player_v15:
-            player_role = v15_env_kwargs(player_cfg)["role"]
+        if is_player_v16:
+            player_role = v16_env_kwargs(player_cfg)["role"]
         else:
             player_role = player_cfg["train"]["env"]["kwargs"]["role"]
     else:
@@ -303,14 +303,14 @@ if __name__ == "__main__":
 
         bw = torch.load(bot_weights, weights_only=True, map_location=DEVICE.type)
 
-        if bot_cfg.get("version", None) == 15 or bot_cfg["wandb_group"] == "v15":
-            is_bot_v15 = True
+        if bot_cfg.get("version", None) == 16 or bot_cfg["wandb_group"] == "v16":
+            is_bot_v16 = True
             # TODO: ppo or dna loader depending on bot weights
             if any("model_value." in k for k in bw.keys()):
-                print("[bot] Using v15 (DNA) model loader")
+                print("[bot] Using v16 (DNA) model loader")
                 from rl.v15.dna_gnn import ModelLoader
             else:
-                print("[bot] Using v15 (PPO) model loader")
+                print("[bot] Using v16 (PPO) model loader")
                 from rl.v15.ppo_gnn import ModelLoader
 
             bot_loader = ModelLoader(device_type=DEVICE.type, role=bot_role)
@@ -358,37 +358,37 @@ if __name__ == "__main__":
                 obs_space=bot_obs_space,
             )
 
-        # DualVecEnv would need separate SHM buffers for the v14 and v15 observations
+        # DualVecEnv would need separate SHM buffers for the v14 and v16 observations
         # => can't happen
-        if bot_loader and is_bot_v15 != is_player_v15:
-            raise Exception(f"can't mix v15 and non-v15 models: is_player_v15={is_player_v15} and is_bot_v15={is_bot_v15}")
+        if bot_loader and is_bot_v16 != is_player_v16:
+            raise Exception(f"can't mix v16 and non-v16 models: is_player_v16={is_player_v16} and is_bot_v16={is_bot_v16}")
 
-        bot_loader.configure(bot_cfgfile if is_bot_v15 else bot_cfg)
+        bot_loader.configure(bot_cfgfile if is_bot_v16 else bot_cfg)
         bot_loader.load(bot_weights)
         dual_venv_kwargs["envs_model"] = dict(num=args.num_envs, kwargs={})
         dual_venv_kwargs["model_loader"] = bot_loader
 
-    if is_player_v15:
+    if is_player_v16:
         # use VIPBot or HARBot instead
-        assert args.opponent != "MMAI_BATTLEAI", f"DualVecEnv (v15) does not support opponent={args.opponent}"
-        v15_kwargs = dict(env_kwargs)
-        v15_seed = v15_kwargs.pop("seed", 0)
+        assert args.opponent != "MMAI_BATTLEAI", f"DualVecEnv (v16) does not support opponent={args.opponent}"
+        v16_kwargs = dict(env_kwargs)
+        v16_seed = v16_kwargs.pop("seed", 0)
         if args.opponent in ["StupidAI", "BattleAI", "VIPBot", "HARBot"]:
-            env_meta = EnvMeta(type=args.opponent, num=args.num_envs, kwargs=v15_kwargs)
+            env_meta = EnvMeta(type=args.opponent, num=args.num_envs, kwargs=v16_kwargs)
         elif args.opponent.endswith(".onnx"):
             env_meta = EnvMeta(
                 type="onnx_model",
                 num=args.num_envs,
-                kwargs=dict(v15_kwargs, opponent_model=args.opponent),
+                kwargs=dict(v16_kwargs, opponent_model=args.opponent),
             )
         else:
             env_meta = EnvMeta(
                 type="torch_model",
                 num=args.num_envs,
-                kwargs=v15_kwargs,
+                kwargs=v16_kwargs,
                 model_loader=bot_loader,
             )
-        venv_kwargs = dict(seed=v15_seed, env_metas=[env_meta])
+        venv_kwargs = dict(seed=v16_seed, env_metas=[env_meta])
     else:
         # use MMAI_BATTLEAI instead
         assert args.opponent not in ["VIPBot", "HARBot"], f"DualVecEnv (legacy) does not support opponent={args.opponent}"  # v14 uses MMAI_BATTLEAI instead

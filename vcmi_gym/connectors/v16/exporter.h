@@ -19,7 +19,7 @@
 #include <pybind11/pybind11.h>
 
 // pybind11 modules need to be bound in a .cpp file
-namespace Connector::V15 {
+namespace Connector::V16 {
     namespace py = pybind11;
 
     enum class ReturnCode : uint8_t {
@@ -37,5 +37,5 @@ namespace Connector::V15 {
     py::dict getActionTypes();
     py::dict getCombatResults();
 
-    void bindExporterV15(py::module_ & m);
+    void bindExporterV16(py::module_ & m);
 }

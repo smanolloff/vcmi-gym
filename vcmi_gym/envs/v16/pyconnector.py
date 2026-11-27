@@ -24,9 +24,9 @@ from collections import OrderedDict
 from ..util import log
 
 if (os.getenv("VCMIGYM_DEBUG", None) == "1"):
-    from ...connectors.build import exporter_v15 as exporter
+    from ...connectors.build import exporter_v16 as exporter
 else:
-    from ...connectors.rel import exporter_v15 as exporter
+    from ...connectors.rel import exporter_v16 as exporter
 
 MAX_ROUNDS = exporter.get_max_rounds()
 COMBAT_RESULTS = exporter.get_combat_results()
@@ -265,13 +265,13 @@ class PyConnector():
 
         if (os.getenv("VCMIGYM_DEBUG", None) == "1"):
             print("Using debug connector...")
-            from ...connectors.build import connector_v15
+            from ...connectors.build import connector_v16
         else:
-            from ...connectors.rel import connector_v15
+            from ...connectors.rel import connector_v16
 
         print("VCMI connector kwargs: %s" % str(kwargs))
         self.logger.debug("VCMI connector kwargs: %s" % str(kwargs))
-        self._connector = connector_v15.ThreadConnector(
+        self._connector = connector_v16.ThreadConnector(
             maxlogs=self.maxlogs,
             bootTimeout=self.boot_timeout,
             vcmiTimeout=self.vcmi_timeout,

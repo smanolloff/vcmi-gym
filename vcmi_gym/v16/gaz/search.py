@@ -18,7 +18,7 @@ def search(env, logits, predict_values, rng, *, budget, discount, gumbel_scale=1
     """Return a move and a policy target, leaving the env at its real decision.
 
     `logits` follow `env.obs["active_action_ids"]`. `predict_values` takes a list
-    of playable children, all from the root player's perspective. The v15 round
+    of playable children, all from the root player's perspective. The v16 round
     limit is a battle cutoff, so neither terminal nor truncated children bootstrap.
     """
     action_ids = env.obs["active_action_ids"].copy()

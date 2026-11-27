@@ -36,9 +36,9 @@ def label_game(trajectory, winner):
 
 
 def play_games(conn, env_kwargs, indices, config, max_moves, mode):
-    from vcmi_gym.envs.v15 import BattleSession
-    from vcmi_gym.envs.v15.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
-    from vcmi_gym.envs.v15.vcmi_env import Global
+    from vcmi_gym.envs.v16 import BattleSession
+    from vcmi_gym.envs.v16.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
+    from vcmi_gym.envs.v16.vcmi_env import Global
 
     rng = np.random.default_rng(env_kwargs["seed"])
     session = BattleSession(**env_kwargs)

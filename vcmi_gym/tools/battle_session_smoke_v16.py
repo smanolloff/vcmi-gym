@@ -1,14 +1,14 @@
-"""Exercise v15 decisions and checkpointing with two external players."""
+"""Exercise v16 decisions and checkpointing with two external players."""
 
 import argparse
 import os
 import random
 import traceback
 
-from vcmi_gym.envs.v15 import BattleSession
-from vcmi_gym.envs.v15.pyconnector import ACTION_TYPES
-from vcmi_gym.envs.v15.vcmi_env import Action
-from vcmi_gym.tools.checkpoint_smoke_v15 import assert_observation
+from vcmi_gym.envs.v16 import BattleSession
+from vcmi_gym.envs.v16.pyconnector import ACTION_TYPES
+from vcmi_gym.envs.v16.vcmi_env import Action
+from vcmi_gym.tools.checkpoint_smoke_v16 import assert_observation
 
 
 class Policy:

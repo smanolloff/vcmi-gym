@@ -93,7 +93,7 @@ namespace {
     }
 }
 
-namespace Connector::V15::Thread {
+namespace Connector::V16::Thread {
     namespace S15 = MMAI::Schema::V15;
 
     std::vector<std::string> Connector::getLogs() {

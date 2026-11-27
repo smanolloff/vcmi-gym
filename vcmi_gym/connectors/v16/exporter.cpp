@@ -28,7 +28,7 @@
 #include <pybind11/stl.h>
 #include <unordered_map>
 
-namespace Connector::V15 {
+namespace Connector::V16 {
     namespace S15 = MMAI::Schema::V15;
 
     namespace
@@ -94,7 +94,7 @@ namespace Connector::V15 {
         }
     }
 
-    int getVersion() { return 15; }
+    int getVersion() { return 16; }
     int getMaxRounds() { return static_cast<int>(S15::MAX_ROUNDS); }
 
     py::dict getActionTypes() {
@@ -176,7 +176,7 @@ namespace Connector::V15 {
         return res;
     }
 
-    void bindExporterV15(py::module_ & m)
+    void bindExporterV16(py::module_ & m)
     {
         m.def("get_version", &getVersion);
         m.def("get_max_rounds", &getMaxRounds);
@@ -186,9 +186,9 @@ namespace Connector::V15 {
         m.def("get_combat_results", &getCombatResults);
     }
 
-} // namespace Connector::V15
+} // namespace Connector::V16
 
-PYBIND11_MODULE(exporter_v15, m)
+PYBIND11_MODULE(exporter_v16, m)
 {
-    Connector::V15::bindExporterV15(m);
+    Connector::V16::bindExporterV16(m);
 }

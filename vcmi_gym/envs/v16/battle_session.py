@@ -27,7 +27,7 @@ class SearchCheckpoint(NamedTuple):
 
 
 class BattleSession:
-    """One coordinator for all decisions in a headless v15 battle."""
+    """One coordinator for all decisions in a headless v16 battle."""
 
     def __init__(self, *, controllers: Mapping[int, ExternalController] | None = None, **env_kwargs):
         self._controllers = dict(controllers or {})

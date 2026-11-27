@@ -30,7 +30,7 @@
 #include "schema/v15/types.h"
 #include "exporter.h"
 
-namespace Connector::V15::Thread {
+namespace Connector::V16::Thread {
     enum ConnectorState : uint8_t{
         NEW,
         AWAITING_ACTION_0,

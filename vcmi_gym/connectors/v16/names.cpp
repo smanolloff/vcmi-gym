@@ -2,7 +2,7 @@
 #include "schema/v15/graph.h"
 #include "schema/v15/types.h"
 
-namespace Connector::V15::Names {
+namespace Connector::V16::Names {
     namespace NA = S15::Graph::NodeAttributes;
     namespace EA = S15::Graph::EdgeAttributes;
 

@@ -21,7 +21,7 @@ import torch
 
 from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
 from rl.v15.gnn_model import GNNModel
-from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
+from vcmi_gym.envs.v16.vcmi_env import VcmiEnv
 
 
 def main():

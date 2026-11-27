@@ -1,4 +1,4 @@
-"""Train a v15 GNN with two-sided Gumbel AlphaZero self-play."""
+"""Train a v16 GNN with two-sided Gumbel AlphaZero self-play."""
 
 import argparse
 from collections import deque
@@ -18,7 +18,7 @@ from .tree import SearchConfig
 def load_training_model(args):
     import torch
 
-    from vcmi_gym.envs.v15 import VcmiEnv
+    from vcmi_gym.envs.v16 import VcmiEnv
 
     if args.model == "dna":
         from rl.v15.dna_gnn import DNAModel as Model, ModelLoader
@@ -119,8 +119,8 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, help="v15 model and battle config JSON")
-    parser.add_argument("--weights", help="initial v15 PyTorch state dict; omit for random initialization")
+    parser.add_argument("--config", required=True, help="v16 model and battle config JSON")
+    parser.add_argument("--weights", help="initial v16 PyTorch state dict; omit for random initialization")
     parser.add_argument("--resume", help="trainer.pt with model, optimizer, and iteration (replay starts empty)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model", choices=("ppo", "dna"), default="ppo")
