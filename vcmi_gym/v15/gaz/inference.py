@@ -14,6 +14,28 @@ class InferenceStats:
     seconds: float = 0.0
 
 
+def graph_batch(observations, device):
+    import torch
+    from torch_geometric.data import Batch
+
+    from rl.v15.gnn_model import to_hdata_list
+
+    graphs = to_hdata_list(observations, torch.zeros(len(observations), dtype=torch.bool))
+    return Batch.from_data_list(graphs).to(device)
+
+
+def policy_value(policy_model, value_model, batch):
+    from rl.v15.gnn_model import add_action_active_local_ids
+
+    add_action_active_local_ids(batch)
+    if policy_model is value_model:
+        rows, values = policy_model.forward_policy_value(batch)
+    else:
+        rows = policy_model.forward_action_logits(batch)
+        values = value_model.forward_value(batch)
+    return rows, values.flatten().float().tanh()
+
+
 class GNNInference:
     def __init__(self, policy_model, value_model, device):
         self.policy_model = policy_model
@@ -22,33 +44,36 @@ class GNNInference:
 
     def __call__(self, kind, observations):
         import torch
-        from torch_geometric.data import Batch
-
-        from rl.v15.gnn_model import add_action_active_local_ids, to_hdata_list
+        from rl.v15.gnn_model import add_action_active_local_ids
 
         with torch.inference_mode():
-            graphs = to_hdata_list(observations, torch.zeros(len(observations), dtype=torch.bool))
-            batch = Batch.from_data_list(graphs).to(self.device)
+            batch = graph_batch(observations, self.device)
             if kind == "value":
                 return self.value_model.forward_value(batch).flatten().float().cpu().numpy()
+            if kind == "policy_value":
+                (logits, _, _, _), values = policy_value(self.policy_model, self.value_model, batch)
+            else:
+                assert kind == "policy", kind
+                add_action_active_local_ids(batch)
+                logits, _, _, _ = self.policy_model.forward_action_logits(batch)
 
-            assert kind == "policy", kind
-            add_action_active_local_ids(batch)
-            logits, _, _, _ = self.policy_model.forward_action_logits(batch)
             # v15 concatenates active action rows in observation order.
             ends = np.cumsum([len(obs["active_action_ids"]) for obs in observations])
             logits = logits.float().cpu().numpy()
             assert ends[-1] == len(logits), (ends[-1], len(logits))
-            return np.split(logits, ends[:-1])
+            result = np.split(logits, ends[:-1])
+            if kind == "policy_value":
+                return list(zip(result, values.cpu().numpy(), strict=True))
+            return result
 
 
-def serve_inference(workers, predict, *, max_batch, batch_wait):
+def serve_inference(workers, predict, *, max_batch, batch_wait, kinds=("policy", "value"), on_game=None):
     """Service ready workers, each with at most one outstanding request."""
     active = dict(workers)
     summaries = []
-    stats = {kind: InferenceStats() for kind in ("policy", "value")}
+    stats = {kind: InferenceStats() for kind in kinds}
     while active:
-        requests = {"policy": [], "value": []}
+        requests = {kind: [] for kind in kinds}
         sizes = dict.fromkeys(requests, 0)
         idle = set(active)
         ready = wait(idle)
@@ -63,6 +88,9 @@ def serve_inference(workers, predict, *, max_batch, batch_wait):
                 if kind == "done":
                     summaries.append(payload)
                     del active[conn]
+                elif kind == "game":
+                    assert on_game is not None
+                    on_game(payload)
                 else:
                     assert kind in requests and payload, (kind, len(payload))
                     requests[kind].append((conn, payload))

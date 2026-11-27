@@ -516,6 +516,11 @@ class GNNModel(nn.Module):
         """Return flat legal logits, graph indices, local action IDs, and graph count."""
         return self._get_active_logits(self.gnn(hdata), hdata)
 
+    def forward_policy_value(self, hdata):
+        """Return legal action rows and value from a shared GNN pass."""
+        gnn_out = self.gnn(hdata)
+        return self._get_active_logits(gnn_out, hdata), self._forward_value(gnn_out)
+
     def _forward_value(self, gnn_out):
         return self.value_head(gnn_out["Global"])
 
