@@ -1,39 +1,39 @@
 #include "names.h"
-#include "schema/v15/graph.h"
-#include "schema/v15/types.h"
+#include "schema/v16/graph.h"
+#include "schema/v16/types.h"
 
 namespace Connector::V16::Names {
-    namespace NA = S15::Graph::NodeAttributes;
-    namespace EA = S15::Graph::EdgeAttributes;
+    namespace NA = S16::Graph::NodeAttributes;
+    namespace EA = S16::Graph::EdgeAttributes;
 
-    std::string CombatResult(S15::CombatResult cr) {
+    std::string CombatResult(S16::CombatResult cr) {
         switch(cr) {
-        case S15::CombatResult::LEFT_WINS: return "LEFT_WINS";
-        case S15::CombatResult::RIGHT_WINS: return "RIGHT_WINS";
-        case S15::CombatResult::DRAW: return "DRAW";
-        case S15::CombatResult::NONE: return "NONE";
+        case S16::CombatResult::LEFT_WINS: return "LEFT_WINS";
+        case S16::CombatResult::RIGHT_WINS: return "RIGHT_WINS";
+        case S16::CombatResult::DRAW: return "DRAW";
+        case S16::CombatResult::NONE: return "NONE";
         default:
             throw std::runtime_error("Names: unexpected CombatResult: " + std::to_string(EI(cr)));
         }
     }
 
-    std::string ActionType(S15::ActionType at) {
+    std::string ActionType(S16::ActionType at) {
         switch (at) {
-        case S15::ActionType::WAIT: return "WAIT";
-        case S15::ActionType::DEFEND: return "DEFEND";
-        case S15::ActionType::MOVE: return "MOVE";
-        case S15::ActionType::AMOVE: return "AMOVE";
-        case S15::ActionType::SHOOT: return "SHOOT";
+        case S16::ActionType::WAIT: return "WAIT";
+        case S16::ActionType::DEFEND: return "DEFEND";
+        case S16::ActionType::MOVE: return "MOVE";
+        case S16::ActionType::AMOVE: return "AMOVE";
+        case S16::ActionType::SHOOT: return "SHOOT";
         default:
             throw std::runtime_error("Names: unexpected ActionType: " + std::to_string(EI(at)));
         }
     }
 
-    std::string Encoding(S15::Encoding e) {
+    std::string Encoding(S16::Encoding e) {
         switch(e) {
-        case S15::Encoding::CATEGORICAL: return "CATEGORICAL";
-        case S15::Encoding::LINNORM: return "LINNORM";
-        case S15::Encoding::RAW: return "RAW";
+        case S16::Encoding::CATEGORICAL: return "CATEGORICAL";
+        case S16::Encoding::LINNORM: return "LINNORM";
+        case S16::Encoding::RAW: return "RAW";
         default:
             throw std::runtime_error("Names: unexpected Encoding: " + std::to_string(EI(e)));
         }

@@ -10,6 +10,7 @@ from time import perf_counter
 import numpy as np
 
 from .inference import GNNInference, serve_inference
+from .model import load_model
 from .search import search
 
 
@@ -126,8 +127,7 @@ def benchmark(predict, env_kwargs, *, mode, episodes, workers, max_batch, batch_
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="v16 training config JSON")
-    parser.add_argument("--weights", required=True, help="v16 PyTorch state dict")
-    parser.add_argument("--model", choices=("ppo", "dna"), default="ppo")
+    parser.add_argument("--weights", required=True, help="GNN state dict")
     parser.add_argument("--device", default="cpu", help="PyTorch device, e.g. cuda or cpu")
     parser.add_argument("--torch-threads", type=int, default=1)
     parser.add_argument("--mode", choices=("compare", "policy", "topk", "gumbel"), default="compare")
@@ -154,14 +154,11 @@ def main():
         parser.error("--opponent MMAI_MODEL and --opponent-model must be used together")
 
     import torch
-    if args.model == "dna":
-        from rl.v15.dna_gnn import ModelLoader
-    else:
-        from rl.v15.ppo_gnn import ModelLoader
 
     torch.set_num_threads(args.torch_threads)
     with open(args.config) as f:
-        train = json.load(f)["train"]
+        config = json.load(f)
+    train = config["train"]
     if "env_metas" in train:
         env_kwargs = dict(train["env_metas"][args.env_index]["kwargs"])
     else:
@@ -173,18 +170,8 @@ def main():
     if args.map:
         env_kwargs["mapname"] = args.map
 
-    loader = ModelLoader(args.device, env_kwargs["role"])
-    loader.configure(args.config)
-    loader.load(args.weights)
-    model = loader.get_model()
-    if args.model == "dna":
-        policy, value = model.model_policy, model.model_value
-        model_edges = loader.config["train"]["env"]["kwargs"]["ignored_edges"]
-    else:
-        policy = value = model.model
-        model_edges = loader.ignored_edges
-    env_kwargs["ignored_edges"] = model_edges
-    predict = GNNInference(policy, value, model.device)
+    model = load_model(config["model"], env_kwargs["ignored_edges"], args.device, args.weights)
+    predict = GNNInference(model, args.device)
     search_kwargs = dict(budget=args.budget, discount=train["gamma"],
                          gumbel_scale=args.gumbel_scale, q_scale=args.q_scale)
     modes = ("policy", "topk", "gumbel") if args.mode == "compare" else (args.mode,)

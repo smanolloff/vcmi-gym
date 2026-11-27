@@ -12,19 +12,11 @@ import numpy as np
 
 from .actors import collect_games
 from .inference import GNNInference
+from .model import load_model, load_model_state
 from .tree import SearchConfig
 
 
 def load_training_model(args):
-    import torch
-
-    from vcmi_gym.envs.v16 import VcmiEnv
-
-    if args.model == "dna":
-        from rl.v15.dna_gnn import DNAModel as Model, ModelLoader
-    else:
-        from rl.v15.ppo_gnn import PPOModel as Model, ModelLoader
-
     config = json.loads(Path(args.config).read_text())
     train = config["train"]
     if "env_metas" in train:
@@ -32,28 +24,12 @@ def load_training_model(args):
     else:
         assert args.env_index == 0, "--env-index requires train.env_metas"
         env_kwargs = dict(train["env"]["kwargs"])
-    role = env_kwargs["role"]
-    device = torch.device(args.device)
-    if args.weights:
-        loader = ModelLoader(args.device, role)
-        loader.configure(args.config)
-        loader.load(args.weights)
-        model = loader.get_model()
-        ignored = loader.ignored_edges if args.model == "ppo" else train["env"]["kwargs"]["ignored_edges"]
-    else:
-        ignored = env_kwargs["ignored_edges"]
-        model = Model(VcmiEnv.node_types(), VcmiEnv.filtered_edge_types(ignored), config["model"], device)
-
+    model = load_model(config["model"], env_kwargs["ignored_edges"], args.device, args.weights)
     env_kwargs.pop("opponent", None)
-    env_kwargs.update(ignored_edges=ignored, vcmi_stats_mode="disabled", render_each_step=False)
+    env_kwargs.update(vcmi_stats_mode="disabled", render_each_step=False)
     if args.map:
         env_kwargs["mapname"] = args.map
-    return model.eval(), env_kwargs
-
-
-def model_inference(model, kind):
-    policy, value = (model.model_policy, model.model_value) if kind == "dna" else (model.model, model.model)
-    return GNNInference(policy, value, model.device)
+    return model, env_kwargs
 
 
 def atomic_save(state, path):
@@ -73,15 +49,14 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     model, env_kwargs = load_training_model(args)
-    inference = model_inference(model, args.model)
-    baseline = model_inference(deepcopy(model), args.model) if args.eval_games else None
+    inference = GNNInference(model, args.device)
+    baseline = GNNInference(deepcopy(model), args.device) if args.eval_games else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     replay = deque(maxlen=args.replay_size)
     start_iteration = 0
     if args.resume:
         saved = torch.load(args.resume, weights_only=True, map_location="cpu")
-        assert saved["model_kind"] == args.model, (saved["model_kind"], args.model)
-        model.load_state_dict(saved["model"])
+        load_model_state(model, saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         rng.bit_generator.state = saved["rng"]
         start_iteration = saved["iteration"]
@@ -103,7 +78,7 @@ def train(args):
         update = learn(model, inference, optimizer, replay, rng, updates=args.updates, batch_size=args.train_batch)
         state = model.state_dict()
         atomic_save(state, args.output_dir / "latest.pt")
-        atomic_save(dict(iteration=iteration, model_kind=args.model, model=state, optimizer=optimizer.state_dict(),
+        atomic_save(dict(iteration=iteration, model=state, optimizer=optimizer.state_dict(),
                          rng=rng.bit_generator.state), args.output_dir / "trainer.pt")
         metrics = dict(iteration=iteration, selfplay=collection, learner=update, replay_size=len(replay))
         if baseline is not None:
@@ -120,10 +95,10 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="v16 model and battle config JSON")
-    parser.add_argument("--weights", help="initial v16 PyTorch state dict; omit for random initialization")
+    parser.add_argument("--weights", help="initial GNN state dict; omit for random initialization")
     parser.add_argument("--resume", help="trainer.pt with model, optimizer, and iteration (replay starts empty)")
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--model", choices=("ppo", "dna"), default="ppo")
+
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--iterations", type=int, default=1, help="additional collect/learn iterations")
     parser.add_argument("--games", type=int, default=4, help="self-play battles per iteration")

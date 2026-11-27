@@ -14,12 +14,23 @@
 # limitations under the License.
 # =============================================================================
 
-import os
 import argparse
-import time
-import torch
 import json
+import os
+import time
 from datetime import datetime
+
+import torch
+
+from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
+from rl.v15.ppo_gnn import (
+    ModelLoader,
+    eval_model,
+)
+from rl.v15.ppo_gnn import (
+    PPOModel as player_Model,
+)
+from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
 
 OLD_TO_NEW_EDGE_MODULE_NAMES = {
     "<Global___Has___Action>": "<Global___To___Action>",
@@ -104,7 +115,7 @@ def parse_kv(text):
     return key, value
 
 
-def v16_env_kwargs(config):
+def v15_env_kwargs(config):
     train_config = config["train"]
     if "env" in train_config:
         return train_config["env"]["kwargs"]
@@ -171,97 +182,31 @@ if __name__ == "__main__":
     env_kwargs.update(args.envarg or {})
     dual_venv_kwargs = dict(env_kwargs=env_kwargs)
 
-    is_player_v16 = False
-    is_bot_v16 = False
+    is_player = False
+    is_bot = False
 
-    if player_cfg.get("version", None) == 16 or player_cfg["wandb_group"] == "v16":
-        from rl.v15.dual_vec_env import DualVecEnv, EnvMeta
-        from vcmi_gym.envs.v16.vcmi_env import VcmiEnv
+    player_env_kwargs = v15_env_kwargs(player_cfg)
+    dual_venv_kwargs["env_kwargs"]["ignored_edges"] = player_env_kwargs["ignored_edges"]
 
-        player_env_kwargs = v16_env_kwargs(player_cfg)
-        dual_venv_kwargs["env_kwargs"]["ignored_edges"] = player_env_kwargs["ignored_edges"]
+    # NOTE: `make edge-typos` must be reverted (so VCMI reports correct keys)
+    # the `migrate` fn below will allow loading old weights into the fixed model
+    # => the arena can work with both old and new models
+    pw = migrate_edge_key_typos(pw)
 
-        if any("model_policy." in k for k in pw.keys()):
-            print("[player] Using v16 (DNA) model")
-            from rl.v15.dna_gnn import (
-                DNAModel as player_Model,
-                eval_model,
-            )
-        else:
-            print("[player] Using v16 (PPO) model")
-            from rl.v15.ppo_gnn import (
-                PPOModel as player_Model,
-                eval_model,
-            )
-
-        # NOTE: `make edge-typos` must be reverted (so VCMI reports correct keys)
-        # the `migrate` fn below will allow loading old weights into the fixed model
-        # => the arena can work with both old and new models
-        pw = migrate_edge_key_typos(pw)
-
-        player_model = player_Model(
-            node_types=VcmiEnv.node_types(),
-            edge_types=VcmiEnv.filtered_edge_types(player_env_kwargs["ignored_edges"]),
-            config=player_cfg["model"],
-            device=DEVICE
-        ).eval()
-        is_player_v16 = True
-    else:
-        from rl.algos.mppo_dna_gnn.mppo_dna_gnn import (
-            DNAModel,
-            DualVecEnv,
-            eval_model,
-        )
-
-        import vcmi_gym.envs.v13.pyconnector as player_pyconnector_v13
-        import vcmi_gym.envs.v14.pyconnector as player_pyconnector_v14
-        from vcmi_gym.envs.v13.vcmi_env import VcmiEnv as player_VcmiEnv_v13
-        from vcmi_gym.envs.v14.vcmi_env import VcmiEnv as player_VcmiEnv_v14
-
-        state_size_one_hex = pw["model_policy.encoder_hexes.layers.module_0.convs.<hex___ADJACENT___hex>.lin_src.weight"].shape[1]
-        if state_size_one_hex == player_pyconnector_v13.STATE_SIZE_ONE_HEX:
-            print("[player] Using v13 connector")
-            dual_venv_kwargs["env_version"] = 13
-            player_pyconnector = player_pyconnector_v13
-            player_obs_space = player_VcmiEnv_v13.OBSERVATION_SPACE
-        elif state_size_one_hex == player_pyconnector_v14.STATE_SIZE_ONE_HEX:
-            print("[player] Using v14 connector")
-            dual_venv_kwargs["env_version"] = 14
-            player_pyconnector = player_pyconnector_v14
-            player_obs_space = player_VcmiEnv_v14.OBSERVATION_SPACE
-
-        constants = {
-            "STATE_SIZE": player_pyconnector.STATE_SIZE,
-            "STATE_SIZE_ONE_HEX": player_pyconnector.STATE_SIZE_ONE_HEX,
-            "STATE_SIZE_HEXES": player_pyconnector.STATE_SIZE_HEXES,
-            "N_ACTIONS": player_pyconnector.N_ACTIONS,
-            "N_HEX_ACTIONS": player_pyconnector.N_HEX_ACTIONS,
-            "N_NONHEX_ACTIONS": player_pyconnector.N_NONHEX_ACTIONS,
-            "GLOBAL_ATTR_MAP": player_pyconnector.GLOBAL_ATTR_MAP,
-            "GLOBAL_ACT_MAP": player_pyconnector.GLOBAL_ACT_MAP,
-            "HEX_ATTR_MAP": player_pyconnector.HEX_ATTR_MAP,
-            "HEX_ACT_MAP": player_pyconnector.HEX_ACT_MAP,
-            "LINK_ATTR_SIZES": player_pyconnector.LINK_ATTR_SIZES,
-        }
-
-        if any("encoder_other" in k for k in pw.keys()):
-            player_cfg["model"]["legacy_global_encoder"] = True
-        else:
-            player_cfg["model"]["legacy_global_encoder"] = False
-
-        player_model = DNAModel(
-            config=player_cfg["model"],
-            constants=constants,
-            obs_space=player_obs_space,
-            device=DEVICE,
-        ).eval()
+    player_model = player_Model(
+        node_types=VcmiEnv.node_types(),
+        edge_types=VcmiEnv.filtered_edge_types(player_env_kwargs["ignored_edges"]),
+        config=player_cfg["model"],
+        device=DEVICE
+    ).eval()
+    is_player = True
 
     player_model.load_state_dict(pw, strict=True)
     player_model.eval()
 
     if args.player_role == "auto":
-        if is_player_v16:
-            player_role = v16_env_kwargs(player_cfg)["role"]
+        if is_player:
+            player_role = v15_env_kwargs(player_cfg)["role"]
         else:
             player_role = player_cfg["train"]["env"]["kwargs"]["role"]
     else:
@@ -303,92 +248,40 @@ if __name__ == "__main__":
 
         bw = torch.load(bot_weights, weights_only=True, map_location=DEVICE.type)
 
-        if bot_cfg.get("version", None) == 16 or bot_cfg["wandb_group"] == "v16":
-            is_bot_v16 = True
-            # TODO: ppo or dna loader depending on bot weights
-            if any("model_value." in k for k in bw.keys()):
-                print("[bot] Using v16 (DNA) model loader")
-                from rl.v15.dna_gnn import ModelLoader
-            else:
-                print("[bot] Using v16 (PPO) model loader")
-                from rl.v15.ppo_gnn import ModelLoader
+        is_bot = True
+        print("[bot] Using v15 (PPO) model loader")
 
-            bot_loader = ModelLoader(device_type=DEVICE.type, role=bot_role)
-        else:
-            if any("encoder_other" in k for k in bw.keys()):
-                bot_cfg["model"]["legacy_global_encoder"] = True
-            else:
-                bot_cfg["model"]["legacy_global_encoder"] = False
+        bot_loader = ModelLoader(device_type=DEVICE.type, role=bot_role)
 
-            from rl.algos.mppo_dna_gnn.mppo_dna_gnn import ModelLoader
+        if bot_loader and is_bot != is_player:
+            raise Exception(f"can't mix v15 and non-v15 models: is_player={is_player} and is_bot={is_bot}")
 
-            import vcmi_gym.envs.v13.pyconnector as bot_pyconnector_v13
-            import vcmi_gym.envs.v14.pyconnector as bot_pyconnector_v14
-            from vcmi_gym.envs.v13.vcmi_env import VcmiEnv as bot_VcmiEnv_v13
-            from vcmi_gym.envs.v14.vcmi_env import VcmiEnv as bot_VcmiEnv_v14
-
-            state_size_one_hex = bw["model_policy.encoder_hexes.layers.module_0.convs.<hex___ADJACENT___hex>.lin_src.weight"].shape[1]
-            if state_size_one_hex == bot_pyconnector_v13.STATE_SIZE_ONE_HEX:
-                print("Using v13 connector")
-                bot_pyconnector = bot_pyconnector_v13
-                bot_obs_space = bot_VcmiEnv_v13.OBSERVATION_SPACE
-            elif state_size_one_hex == bot_pyconnector_v14.STATE_SIZE_ONE_HEX:
-                print("Using v14 connector")
-                bot_pyconnector = bot_pyconnector_v14
-                bot_obs_space = bot_VcmiEnv_v14.OBSERVATION_SPACE
-
-            constants = {
-                "STATE_SIZE": bot_pyconnector.STATE_SIZE,
-                "STATE_SIZE_ONE_HEX": bot_pyconnector.STATE_SIZE_ONE_HEX,
-                "STATE_SIZE_HEXES": bot_pyconnector.STATE_SIZE_HEXES,
-                "N_ACTIONS": bot_pyconnector.N_ACTIONS,
-                "N_HEX_ACTIONS": bot_pyconnector.N_HEX_ACTIONS,
-                "N_NONHEX_ACTIONS": bot_pyconnector.N_NONHEX_ACTIONS,
-                "GLOBAL_ATTR_MAP": bot_pyconnector.GLOBAL_ATTR_MAP,
-                "GLOBAL_ACT_MAP": bot_pyconnector.GLOBAL_ACT_MAP,
-                "HEX_ATTR_MAP": bot_pyconnector.HEX_ATTR_MAP,
-                "HEX_ACT_MAP": bot_pyconnector.HEX_ACT_MAP,
-                "LINK_ATTR_SIZES": bot_pyconnector.LINK_ATTR_SIZES,
-            }
-
-            bot_loader = ModelLoader(
-                device_type=DEVICE.type,
-                role=bot_role,
-                constants=constants,
-                obs_space=bot_obs_space,
-            )
-
-        # DualVecEnv would need separate SHM buffers for the v14 and v16 observations
-        # => can't happen
-        if bot_loader and is_bot_v16 != is_player_v16:
-            raise Exception(f"can't mix v16 and non-v16 models: is_player_v16={is_player_v16} and is_bot_v16={is_bot_v16}")
-
-        bot_loader.configure(bot_cfgfile if is_bot_v16 else bot_cfg)
+        bot_loader.configure(bot_cfgfile if is_bot else bot_cfg)
         bot_loader.load(bot_weights)
         dual_venv_kwargs["envs_model"] = dict(num=args.num_envs, kwargs={})
         dual_venv_kwargs["model_loader"] = bot_loader
 
-    if is_player_v16:
+    if is_player:
         # use VIPBot or HARBot instead
-        assert args.opponent != "MMAI_BATTLEAI", f"DualVecEnv (v16) does not support opponent={args.opponent}"
-        v16_kwargs = dict(env_kwargs)
-        v16_seed = v16_kwargs.pop("seed", 0)
+        assert args.opponent != "MMAI_BATTLEAI", f"DualVecEnv (v15) does not support opponent={args.opponent}"
+        kwargs = dict(env_kwargs)
+        seed = kwargs.pop("seed", 0)
         if args.opponent in ["StupidAI", "BattleAI", "VIPBot", "HARBot"]:
-            env_meta = EnvMeta(type=args.opponent, num=args.num_envs, kwargs=v16_kwargs)
+            env_meta = EnvMeta(type=args.opponent, num=args.num_envs, kwargs=kwargs)
         elif args.opponent.endswith(".onnx"):
             env_meta = EnvMeta(
                 type="onnx_model",
                 num=args.num_envs,
-                kwargs=dict(v16_kwargs, opponent_model=args.opponent),
+                kwargs=dict(kwargs, opponent_model=args.opponent),
             )
         else:
             env_meta = EnvMeta(
                 type="torch_model",
                 num=args.num_envs,
-                kwargs=v16_kwargs,
+                kwargs=kwargs,
                 model_loader=bot_loader,
             )
-        venv_kwargs = dict(seed=v16_seed, env_metas=[env_meta])
+        venv_kwargs = dict(seed=seed, env_metas=[env_meta])
     else:
         # use MMAI_BATTLEAI instead
         assert args.opponent not in ["VIPBot", "HARBot"], f"DualVecEnv (legacy) does not support opponent={args.opponent}"  # v14 uses MMAI_BATTLEAI instead

@@ -74,8 +74,8 @@ reportImplicitStringConcatenation = false  # Long messages can wrap as adjacent 
 #         usually because it was imported.
 # Rule of thumb: Keep generated, large, or irrelevant directories in exclude.
 # Add only imported third-party/generated paths to ignore when diagnostics leak through.
-exclude = [".venv", "data", "export", "notes", "tmp", "vcmi", "wandb"]
-ignore = [".venv", "data", "export", "notes", "tmp", "vcmi", "wandb"]
+exclude = [".venv", "/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
+ignore = [".venv", "/data", "/export", "/notes", "/tmp", "/vcmi", "/wandb"]
 
 # executionEnvironments = [
 #     # Calling private methods from tests is still a bad idea, but is sometimes necessary

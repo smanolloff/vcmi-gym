@@ -122,6 +122,30 @@ class TreeTest(unittest.TestCase):
         self.assertEqual([s.value for s in label_game(rows, -1)], [0, 0, 0, 0])
 
 
+class ModelStateTest(unittest.TestCase):
+    def test_loads_bare_and_wrapped_state_dicts(self):
+        from torch import nn, testing
+        from .model import load_model_state
+
+        source = nn.Linear(2, 1)
+        wrapper = nn.Module()
+        wrapper.model = source
+        for state in (source.state_dict(), wrapper.state_dict()):
+            target = nn.Linear(2, 1)
+            load_model_state(target, state)
+            testing.assert_close(target.state_dict(), source.state_dict())
+
+    def test_rejects_separate_policy_and_value_state_dicts(self):
+        from torch import nn
+        from .model import load_model_state
+
+        wrapper = nn.Module()
+        wrapper.model_policy = nn.Linear(2, 1)
+        wrapper.model_value = nn.Linear(2, 1)
+        with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+            load_model_state(nn.Linear(2, 1), wrapper.state_dict())
+
+
 class LearnerTest(unittest.TestCase):
     def test_ragged_policy_loss_matches_independent_log_softmax(self):
         import torch

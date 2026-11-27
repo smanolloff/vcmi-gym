@@ -18,7 +18,7 @@
 
 // Linux builds fail without this include (used in types.h)
 #include "schema/base.h"
-#include "schema/v15/types.h"
+#include "schema/v16/types.h"
 
 #include <pybind11/numpy.h>
 

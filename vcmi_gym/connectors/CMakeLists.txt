@@ -37,24 +37,25 @@ endif()
 include_directories(SYSTEM ${Boost_INCLUDE_DIR})
 
 #
-# V13
+# V15
 #
-set(CONNECTOR_V13_FILES v13/common.h v13/common.cpp v13/connector.cpp v13/threadconnector.h v13/threadconnector.cpp)
-set(EXPORTER_V13_FILES v13/exporter.h v13/exporter.cpp)
-pybind11_add_module(connector_v13 ${CONNECTOR_V13_FILES})
-pybind11_add_module(exporter_v13 ${EXPORTER_V13_FILES})
-target_include_directories(connector_v13 PUBLIC "${VCMI_DIR}")
-target_include_directories(connector_v13 PUBLIC "${VCMI_DIR}/AI/MMAI")
-target_include_directories(exporter_v13 PUBLIC "${VCMI_DIR}")
-target_include_directories(exporter_v13 PUBLIC "${VCMI_DIR}/AI/MMAI")
-target_link_libraries(connector_v13 PRIVATE "${Boost_LIBRARIES}")
-target_link_libraries(connector_v13 PUBLIC ${LIBMLCLIENT})
-set_property(TARGET exporter_v13 PROPERTY SUFFIX)
-set_property(TARGET connector_v13 PROPERTY SUFFIX)
+set(CONNECTOR_V15_FILES v15/common.h v15/connector.cpp v15/threadconnector.h v15/threadconnector.cpp)
+set(EXPORTER_V15_FILES v15/exporter.h v15/exporter.cpp v15/names.h v15/names.cpp)
+pybind11_add_module(connector_v15 ${CONNECTOR_V15_FILES})
+pybind11_add_module(exporter_v15 ${EXPORTER_V15_FILES})
+target_include_directories(connector_v15 PUBLIC "${VCMI_DIR}")
+target_include_directories(connector_v15 PUBLIC "${VCMI_DIR}/AI/MMAI")
+target_include_directories(exporter_v15 PUBLIC "${VCMI_DIR}")
+target_include_directories(exporter_v15 PUBLIC "${VCMI_DIR}/AI/MMAI")
+target_link_libraries(connector_v15 PRIVATE "${Boost_LIBRARIES}")
+target_link_libraries(connector_v15 PUBLIC ${LIBMLCLIENT})
+set_property(TARGET exporter_v15 PROPERTY SUFFIX)
+set_property(TARGET connector_v15 PROPERTY SUFFIX)
 if(DEBUG_BUILD)
-    target_compile_definitions(connector_v13 PRIVATE DEBUG_BUILD)
-    target_compile_definitions(exporter_v13 PRIVATE DEBUG_BUILD)
+    target_compile_definitions(connector_v15 PRIVATE DEBUG_BUILD)
+    target_compile_definitions(exporter_v15 PRIVATE DEBUG_BUILD)
 endif()
+
 
 #
 # V16

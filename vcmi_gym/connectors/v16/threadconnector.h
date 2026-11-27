@@ -27,7 +27,7 @@
 #include <variant>
 
 #include "ML/MLClient.h"
-#include "schema/v15/types.h"
+#include "schema/v16/types.h"
 #include "exporter.h"
 
 namespace Connector::V16::Thread {
@@ -126,7 +126,7 @@ namespace Connector::V16::Thread {
         py::dict buildObsDict(const MMAI::Schema::IState * s);
         MMAI::Schema::Action getAction(const MMAI::Schema::IState * s, int side);
         MMAI::Schema::Action getActionDummy(MMAI::Schema::IState);
-        const MMAI::Schema::V15::ISupplementaryData* extractSupplementaryData(const MMAI::Schema::IState *s);
+        const MMAI::Schema::V16::ISupplementaryData* extractSupplementaryData(const MMAI::Schema::IState *s);
 
         // essentially, all of .reset(), .render() and .step() are a form of getState
         ReturnCode getState(const char* funcname, int side, int action, std::optional<uint64_t> id = {});
@@ -303,7 +303,7 @@ namespace Connector::V16::Thread {
         void shutdown();
         std::vector<std::string> getLogs();
 
-        virtual int version() { return 15; };
+        virtual int version() { return 16; };
         virtual ~Connector() = default;
     };
 }

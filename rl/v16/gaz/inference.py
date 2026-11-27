@@ -24,22 +24,17 @@ def graph_batch(observations, device):
     return Batch.from_data_list(graphs).to(device)
 
 
-def policy_value(policy_model, value_model, batch):
+def policy_value(model, batch):
     from rl.v15.gnn_model import add_action_active_local_ids
 
     add_action_active_local_ids(batch)
-    if policy_model is value_model:
-        rows, values = policy_model.forward_policy_value(batch)
-    else:
-        rows = policy_model.forward_action_logits(batch)
-        values = value_model.forward_value(batch)
+    rows, values = model.forward_policy_value(batch)
     return rows, values.flatten().float().tanh()
 
 
 class GNNInference:
-    def __init__(self, policy_model, value_model, device):
-        self.policy_model = policy_model
-        self.value_model = value_model
+    def __init__(self, model, device):
+        self.model = model
         self.device = device
 
     def __call__(self, kind, observations):
@@ -49,13 +44,13 @@ class GNNInference:
         with torch.inference_mode():
             batch = graph_batch(observations, self.device)
             if kind == "value":
-                return self.value_model.forward_value(batch).flatten().float().cpu().numpy()
+                return self.model.forward_value(batch).flatten().float().cpu().numpy()
             if kind == "policy_value":
-                (logits, _, _, _), values = policy_value(self.policy_model, self.value_model, batch)
+                (logits, _, _, _), values = policy_value(self.model, batch)
             else:
                 assert kind == "policy", kind
                 add_action_active_local_ids(batch)
-                logits, _, _, _ = self.policy_model.forward_action_logits(batch)
+                logits, _, _, _ = self.model.forward_action_logits(batch)
 
             # v16 concatenates active action rows in observation order.
             ends = np.cumsum([len(obs["active_action_ids"]) for obs in observations])

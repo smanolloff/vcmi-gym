@@ -18,9 +18,9 @@
 #include "ML/model_wrappers/function.h"
 #include "common.h"
 #include "schema/base.h"
-#include "schema/v15/constants.h"
-#include "schema/v15/graph.h"
-#include "schema/v15/types.h"
+#include "schema/v16/constants.h"
+#include "schema/v16/graph.h"
+#include "schema/v16/types.h"
 #include "ML/model_wrappers/scripted.h"
 #include "ML/model_wrappers/path.h"
 #include "exporter.h"
@@ -74,7 +74,7 @@
 namespace {
     int RandomValidAction(const MMAI::Schema::IState * s) {
         auto any = s->getSupplementaryData();
-        const auto * sup = std::any_cast<const MMAI::Schema::V15::ISupplementaryData*>(any);
+        const auto * sup = std::any_cast<const MMAI::Schema::V16::ISupplementaryData*>(any);
         const auto * G = sup->getGraph();
 
         auto activeIds = G->getActiveActionIds();
@@ -94,7 +94,7 @@ namespace {
 }
 
 namespace Connector::V16::Thread {
-    namespace S15 = MMAI::Schema::V15;
+    namespace S16 = MMAI::Schema::V16;
 
     std::vector<std::string> Connector::getLogs() {
         return std::vector<std::string>(logs.begin(), logs.end());
@@ -185,31 +185,31 @@ namespace Connector::V16::Thread {
 
     // EOF TEST SIGNAL HANDLING
 
-    const MMAI::Schema::V15::ISupplementaryData* Connector::extractSupplementaryData(const MMAI::Schema::IState *s) {
+    const MMAI::Schema::V16::ISupplementaryData* Connector::extractSupplementaryData(const MMAI::Schema::IState *s) {
         LOG("Extracting supplementary data...");
         auto any = s->getSupplementaryData();
         if(!any.has_value()) throw std::runtime_error("extractSupplementaryData: supdata is empty");
-        const auto & t = typeid(const MMAI::Schema::V15::ISupplementaryData*);
-        auto err = MMAI::Schema::AnyCastError(any, typeid(const MMAI::Schema::V15::ISupplementaryData*));
+        const auto & t = typeid(const MMAI::Schema::V16::ISupplementaryData*);
+        auto err = MMAI::Schema::AnyCastError(any, typeid(const MMAI::Schema::V16::ISupplementaryData*));
 
         if(!err.empty()) {
             LOGFMT("anycast for getSumpplementaryData error: %s", err);
         }
 
-        return std::any_cast<const MMAI::Schema::V15::ISupplementaryData*>(s->getSupplementaryData());
+        return std::any_cast<const MMAI::Schema::V16::ISupplementaryData*>(s->getSupplementaryData());
     };
 
     py::dict Connector::buildObsDict(const MMAI::Schema::IState * s) {
         LOG("Convert IState -> p_dict");
         const auto * sup = extractSupplementaryData(s);
-        assert(sup->getType() == MMAI::Schema::V15::ISupplementaryData::Type::REGULAR);
+        assert(sup->getType() == MMAI::Schema::V16::ISupplementaryData::Type::REGULAR);
 
         const auto * G = sup->getGraph();
 
-        auto nodeTypeMap = std::unordered_map<S15::Graph::ElementType, std::string>{};
+        auto nodeTypeMap = std::unordered_map<S16::Graph::ElementType, std::string>{};
 
         auto p_nodesdict = py::dict();
-        for (const auto & [type, name, size] : MMAI::Schema::V15::NODE_TYPES)
+        for (const auto & [type, name, size] : MMAI::Schema::V16::NODE_TYPES)
         {
             const auto & nodes = G->getNodes(type);
             const auto N = static_cast<py::ssize_t>(nodes.size());
@@ -234,7 +234,7 @@ namespace Connector::V16::Thread {
         }
 
         auto p_edgesdict = py::dict();
-        for (const auto & [type, name, endpoints, size] : MMAI::Schema::V15::EDGE_TYPES)
+        for (const auto & [type, name, endpoints, size] : MMAI::Schema::V16::EDGE_TYPES)
         {
             auto p_edict = py::dict();
 
@@ -331,10 +331,10 @@ namespace Connector::V16::Thread {
     }
 
     bool Connector::isTerminal(const MMAI::Schema::IState * s) {
-        using Global = S15::Graph::NodeAttributes::Global;
+        using Global = S16::Graph::NodeAttributes::Global;
         const auto * graph = extractSupplementaryData(s)->getGraph();
-        const auto * global = graph->getNodes(S15::Graph::ElementType::NODE_GLOBAL).at(0);
-        return global->rawAttributes().at(EI(Global::BATTLE_WINNER)) != EI(S15::CombatResult::NONE);
+        const auto * global = graph->getNodes(S16::Graph::ElementType::NODE_GLOBAL).at(0);
+        return global->rawAttributes().at(EI(Global::BATTLE_WINNER)) != EI(S16::CombatResult::NONE);
     }
 
     py::dict Connector::buildBattleDecision() {
@@ -414,7 +414,7 @@ namespace Connector::V16::Thread {
         SHUTDOWN_PYTHON_RETURN("");
         auto code = getState(__func__, side, MMAI::Schema::ACTION_RENDER_ANSI);
         const auto * sup = extractSupplementaryData(state);
-        assert(sup->getType() == MMAI::Schema::V15::ISupplementaryData::Type::ANSI_RENDER);
+        assert(sup->getType() == MMAI::Schema::V16::ISupplementaryData::Type::ANSI_RENDER);
         LOG("return state->ansiRender");
         return {static_cast<int>(code), sup->getAnsiRender()};
     }
@@ -541,7 +541,7 @@ namespace Connector::V16::Thread {
         LOGFMT("obtain lock%d: done", side);
 
         // ANSI rendering re-enters the model callback for the same decision, even at terminal.
-        if (battleMode && extractSupplementaryData(s)->getType() != S15::ISupplementaryData::Type::ANSI_RENDER) {
+        if (battleMode && extractSupplementaryData(s)->getType() != S16::ISupplementaryData::Type::ANSI_RENDER) {
             const bool terminal = isTerminal(s);
             if (terminal && (terminalPublished || resettingBattle))
                 return MMAI::Schema::ACTION_RESET;
@@ -740,7 +740,7 @@ namespace Connector::V16::Thread {
         if (getState(__func__, battlePlayer(), MMAI::Schema::ACTION_RENDER_ANSI, id) != ReturnCode::OK)
             throw VCMIConnectorException("Did not receive the battle render");
         const auto * sup = extractSupplementaryData(state);
-        if (sup->getType() != S15::ISupplementaryData::Type::ANSI_RENDER)
+        if (sup->getType() != S16::ISupplementaryData::Type::ANSI_RENDER)
             throw VCMIConnectorException("Expected an ANSI battle render");
         return sup->getAnsiRender();
     }

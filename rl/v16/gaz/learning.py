@@ -32,7 +32,7 @@ def learn(model, inference, optimizer, replay, rng, *, updates, batch_size):
         weights = torch.as_tensor(np.concatenate([s.policy for s in chosen]), device=inference.device)
         outcomes = torch.as_tensor([s.value for s in chosen], dtype=torch.float32, device=inference.device)
         optimizer.zero_grad(set_to_none=True)
-        (logits, graph_index, _, graph_count), values = policy_value(inference.policy_model, inference.value_model, batch)
+        (logits, graph_index, _, graph_count), values = policy_value(model, batch)
         assert logits.shape == weights.shape, (logits.shape, weights.shape)
         loss_p = policy_loss(logits.float(), graph_index, weights, graph_count)
         loss_v = F.mse_loss(values, outcomes)
