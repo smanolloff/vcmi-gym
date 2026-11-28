@@ -50,7 +50,7 @@ class TreeSession[DecisionT: Decision, Checkpoint](Protocol):
         ...
 
     def checkpoint(self) -> Checkpoint:
-        """Save the root decision before exploring."""
+        """Save the current decision, including within an active search."""
         ...
 
     def restore(self, checkpoint: Checkpoint, /) -> DecisionT:
@@ -78,6 +78,7 @@ class SearchConfig:
 class SearchProfile:
     """Worker wall time spent in speculative simulator calls."""
 
+    checkpoints: int = 0
     checkpoint_seconds: float = 0.0
     restores: int = 0
     restore_seconds: float = 0.0
@@ -86,7 +87,7 @@ class SearchProfile:
 
 
 @dataclass
-class Node:
+class Node[Checkpoint]:
     """An evaluated decision and statistics for its outgoing actions."""
 
     player: int
@@ -95,7 +96,8 @@ class Node:
     value: float
     visits: NDArray[np.int64]
     value_sums: NDArray[np.float64]
-    children: dict[int, Node] = field(default_factory=dict)
+    checkpoint: Checkpoint | None
+    children: dict[int, Node[Checkpoint] | float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ def player_value(side0_value: float, player: int) -> float:
     return side0_value if player == 0 else -side0_value
 
 
-def make_node(decision: Decision, evaluate: Evaluate) -> Node:
+def make_node[Checkpoint](decision: Decision, evaluate: Evaluate, checkpoint: Checkpoint | None) -> Node[Checkpoint]:
     """Evaluate a playable decision and allocate its edge statistics."""
     action_ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
     player = decision.player
@@ -132,10 +134,11 @@ def make_node(decision: Decision, evaluate: Evaluate) -> Node:
         value,
         np.zeros(logits.size, dtype=np.int64),
         np.zeros(logits.size),
+        checkpoint,
     )
 
 
-def improved_logits(node: Node, config: SearchConfig) -> NDArray[np.float64]:
+def improved_logits[Checkpoint](node: Node[Checkpoint], config: SearchConfig) -> NDArray[np.float64]:
     """Add a visit-scaled completed-Q bonus to the prior policy."""
     visited = node.visits > 0
     if not visited.any():
@@ -153,52 +156,78 @@ def improved_logits(node: Node, config: SearchConfig) -> NDArray[np.float64]:
     return node.logits + scale * (completed - completed.min()) / span
 
 
-def interior_action(node: Node, config: SearchConfig) -> int:
+def interior_action[Checkpoint](node: Node[Checkpoint], config: SearchConfig) -> int:
     """Select the edge furthest below its improved policy allocation."""
     # Deterministic allocation toward the improved policy, without interior noise.
     residual = softmax(improved_logits(node, config)) - node.visits / (1 + node.visits.sum())
     return int(np.argmax(residual))
 
 
+def capture[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint], profile: SearchProfile | None
+) -> Checkpoint:
+    """Capture a decision checkpoint and optionally record the cost."""
+    started = perf_counter() if profile is not None else 0.0
+    checkpoint = session.checkpoint()
+    if profile is not None:
+        profile.checkpoint_seconds += perf_counter() - started
+        profile.checkpoints += 1
+    return checkpoint
+
+
 def simulate[DecisionT: Decision, Checkpoint](
     session: TreeSession[DecisionT, Checkpoint],
-    decision: DecisionT,
-    node: Node,
+    current: Node[Checkpoint] | None,
+    node: Node[Checkpoint],
     slot: int,
     evaluate: Evaluate,
     terminal_value: Callable[[DecisionT, int], float | None],
     config: SearchConfig,
     profile: SearchProfile | None = None,
-) -> int:
-    """Explore one path and back up its value from each acting player's perspective."""
-    path: list[tuple[Node, int]] = []
+) -> tuple[int, Node[Checkpoint] | None]:
+    """Traverse cached edges in Python and step the simulator only on expansion."""
+    path: list[tuple[Node[Checkpoint], int]] = []
     while True:
         path.append((node, slot))
-        started = perf_counter() if profile is not None else 0.0
-        decision = session.step(decision.id, int(node.action_ids[slot]))
-        if profile is not None:
-            profile.speculative_step_seconds += perf_counter() - started
-            profile.speculative_steps += 1
-        score = terminal_value(decision, len(path))
-        if score is not None:
-            assert -1 <= score <= 1, score
-            value, player = score, 0
-            break
-
         child = node.children.get(slot)
         if child is None:
-            child = make_node(decision, evaluate)
+            if current is not node:
+                checkpoint = node.checkpoint
+                assert checkpoint is not None, "Missing checkpoint at expansion parent"
+                started = perf_counter() if profile is not None else 0.0
+                decision = session.restore(checkpoint)
+                if profile is not None:
+                    profile.restore_seconds += perf_counter() - started
+                    profile.restores += 1
+                ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
+                assert decision.player == node.player and np.array_equal(ids, node.action_ids), (
+                    "Restored checkpoint changed the player or legal actions",
+                    decision.player,
+                    node.player,
+                    ids,
+                    node.action_ids,
+                )
+            else:
+                decision = session.decision
+            started = perf_counter() if profile is not None else 0.0
+            decision = session.step(decision.id, node.action_ids.item(slot))
+            if profile is not None:
+                profile.speculative_step_seconds += perf_counter() - started
+                profile.speculative_steps += 1
+            score = terminal_value(decision, len(path))
+            if score is None:
+                checkpoint = capture(session, profile) if len(path) < config.max_depth else None
+                child = current = make_node(decision, evaluate, checkpoint)
+            else:
+                assert -1 <= score <= 1, score
+                child, current = score, None
             node.children[slot] = child
-            value, player = child.value, child.player
-            break
-        assert child.player == decision.player and np.array_equal(
-            child.action_ids, cast(NDArray[np.int64], decision.observation["active_action_ids"])
-        ), "Replaying the tree path changed the player or legal actions"
-        if len(path) == config.max_depth:
-            value, player = child.value, child.player
-            break
-        node = child
-        slot = interior_action(node, config)
+        elif isinstance(child, Node) and len(path) < config.max_depth:
+            node = child
+            slot = interior_action(node, config)
+            continue
+        value, player = (child.value, child.player) if isinstance(child, Node) else (child, 0)
+        break
 
     for node, slot in reversed(path):
         if node.player != player:
@@ -206,7 +235,7 @@ def simulate[DecisionT: Decision, Checkpoint](
         node.visits[slot] += 1
         node.value_sums[slot] += value
         player = node.player
-    return len(path)
+    return len(path), current
 
 
 def tree_search[DecisionT: Decision, Checkpoint](
@@ -234,35 +263,26 @@ def tree_search[DecisionT: Decision, Checkpoint](
         return TreeResult(ids.item(0), ids.copy(), np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.int64), 0)
 
     assert evaluate is not None, "Search with multiple legal actions requires a policy and value evaluator"
-    root = make_node(decision, evaluate)
     if config.gumbel_scale:
         assert rng is not None, "Gumbel noise requires a random number generator"
         noise = config.gumbel_scale * rng.gumbel(size=ids.size)
     else:
         noise = np.zeros(ids.size)
     k = min(config.max_considered_actions, config.simulations, ids.size)
-    candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
-    started = perf_counter() if profile is not None else 0.0
-    checkpoint = session.checkpoint()
-    if profile is not None:
-        profile.checkpoint_seconds += perf_counter() - started
+    checkpoint = capture(session, profile)
     remaining = config.simulations
     depth_reached = 0
 
     def run(slot: int | np.intp) -> None:
-        nonlocal depth_reached, remaining
-        current = decision
-        if remaining != config.simulations:
-            restore_started = perf_counter() if profile is not None else 0.0
-            current = session.restore(checkpoint)
-            if profile is not None:
-                profile.restore_seconds += perf_counter() - restore_started
-                profile.restores += 1
-        depth = simulate(session, current, root, int(slot), evaluate, terminal_value, config, profile)
+        nonlocal current, depth_reached, remaining
+        depth, current = simulate(session, current, root, int(slot), evaluate, terminal_value, config, profile)
         depth_reached = max(depth_reached, depth)
         remaining -= 1
 
     try:
+        root = make_node(decision, evaluate, checkpoint)
+        current: Node[Checkpoint] | None = root
+        candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
         # Compare surviving actions only after equal additional visits. If the
         # budget cannot fund a whole round, spend the remainder on the winner.
         while len(candidates) > 1 and remaining >= len(candidates):

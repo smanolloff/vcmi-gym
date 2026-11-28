@@ -1,4 +1,4 @@
-"""Test rewindable tree search, model checkpoints, and losses."""
+"""Test checkpointed tree search, model checkpoints, and losses."""
 
 from __future__ import annotations
 
@@ -50,8 +50,8 @@ class Session:
         return self.decision
 
     def checkpoint(self) -> str:
-        """Save the fixture's root position."""
-        assert not self.active
+        """Save the current fixture position, even during search."""
+        assert not self.decision.terminal
         self.active = True
         return self.position
 
@@ -84,10 +84,10 @@ def evaluate(obs: Observation) -> tuple[NDArray[np.float64], float]:
 
 
 class TreeTest(unittest.TestCase):
-    """Check tree search statistics and deterministic replay."""
+    """Check tree search statistics and checkpoint branching."""
 
-    def test_search_runs_deeper_and_rewinds_from_terminal(self) -> None:
-        """Unroll a second move and restore the root when search finishes."""
+    def test_search_expands_each_edge_once_and_restores_root(self) -> None:
+        """Jump to saved inner positions rather than replaying their root moves."""
         battle = Session(
             {
                 "root": (0, {51: "same", 33: "other"}),
@@ -102,9 +102,10 @@ class TreeTest(unittest.TestCase):
         profile = SearchProfile()
         found = tree_search(battle, evaluate, terminal_value, None, config, profile=profile)
 
-        self.assertEqual(profile.restores, config.simulations)
-        self.assertEqual(profile.speculative_steps, len(battle.actions))
-        self.assertGreater(profile.speculative_steps, config.simulations)
+        self.assertEqual(battle.actions, [51, 33, 9, 9])
+        self.assertEqual(profile.checkpoints, 3)
+        self.assertEqual(profile.restores, 4)
+        self.assertEqual(profile.speculative_steps, 4)
         self.assertEqual(found.action, 51)
         self.assertEqual(found.depth_reached, 2)
         self.assertEqual(found.root_visits.tolist(), [4, 4])
@@ -146,21 +147,23 @@ class TreeTest(unittest.TestCase):
         for next_player, expected in ((0, 0.75), (1, -0.75)):
             with self.subTest(next_player=next_player):
                 battle = Session({"root": (0, {12: "child"}), "child": (next_player, {7: "0"}), "0": (None, {})})
-                root = make_node(battle.decision, evaluate)
+                root = make_node(battle.decision, evaluate, battle.checkpoint())
 
                 def leaf(_obs: Observation) -> tuple[NDArray[np.float64], float]:
                     return np.zeros(1), 0.75
 
-                depth = simulate(battle, battle.decision, root, 0, leaf, terminal_value, SearchConfig())
+                depth, _ = simulate(battle, root, root, 0, leaf, terminal_value, SearchConfig())
                 self.assertEqual(depth, 1)
                 self.assertAlmostEqual(root.value_sums.item(0), expected)
 
     def test_depth_cap_and_fresh_ids(self) -> None:
-        """Respect the depth bound even when replay publishes new decision IDs."""
+        """Reuse depth-capped evaluations without capturing unusable checkpoints."""
         battle = Session({"root": (0, {12: "child", 15: "child"}), "child": (1, {7: "0"}), "0": (None, {})})
-        found = tree_search(battle, evaluate, terminal_value, None, SearchConfig(6, 2, 1, 0))
+        profile = SearchProfile()
+        found = tree_search(battle, evaluate, terminal_value, None, SearchConfig(6, 2, 1, 0), profile=profile)
         self.assertEqual(found.depth_reached, 1)
-        self.assertNotIn(7, battle.actions)
+        self.assertEqual(battle.actions, [12, 15])
+        self.assertEqual(profile.checkpoints, 1)
 
     def test_only_action_has_one_hot_target_without_search(self) -> None:
         """Skip simulation for a forced move."""
@@ -183,8 +186,8 @@ class TreeTest(unittest.TestCase):
     def test_terminal_score_is_backed_up_from_side_zero(self) -> None:
         """Convert the terminal score even when the last actor is side 1."""
         battle = Session({"root": (1, {12: "0.4"}), "0.4": (None, {})})
-        root = make_node(battle.decision, evaluate)
-        simulate(battle, battle.decision, root, 0, evaluate, terminal_value, SearchConfig())
+        root = make_node(battle.decision, evaluate, battle.checkpoint())
+        simulate(battle, root, root, 0, evaluate, terminal_value, SearchConfig())
         self.assertAlmostEqual(root.value_sums.item(0), -0.4)
 
 
