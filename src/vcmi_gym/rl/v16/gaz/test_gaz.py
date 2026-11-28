@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import unittest
 from multiprocessing import Pipe, current_process
-from threading import Thread
+from threading import Event, Thread
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
+from .actors import collect_games
 from .inference import PipeEndpoint, serve_inference
 from .search import search
+from .tree import SearchConfig
 
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
@@ -183,6 +185,49 @@ class BatchingTest(unittest.TestCase):
         self.assertEqual([len(batch) for _, batch in calls], [3, 1])
         self.assertEqual((stats["value"].batches, stats["value"].graphs), (2, 4))
         self.assertEqual(stats["policy"].batches, 0)
+
+
+class SchedulingTest(unittest.TestCase):
+    """Check that a fast worker can take work while a slower game is still in flight."""
+
+    def test_selfplay_dispatches_pending_games_to_the_first_available_worker(self) -> None:
+        """A fast worker takes all three queued games before the slow one reports."""
+        fast_drained = Event()
+        fast_games: list[int] = []
+        slow_games: list[int] = []
+
+        def worker(pipe: PipeEndpoint, completed: list[int], *, slow: bool) -> None:
+            with pipe:
+                _, _, _, index = cast(tuple[SearchConfig, str, bool, int | None], pipe.recv())
+                if slow:
+                    assert fast_drained.wait(timeout=5), "Fast worker never drained the queue"
+                while index is not None:
+                    completed.append(index)
+                    pipe.send(("game", ()))
+                    index = cast(int | None, pipe.recv())
+                timings: dict[str, int | float] = {}
+                pipe.send(("done", ({"games": len(completed), "efficiency_sum": 0.0}, timings)))
+                if not slow:
+                    fast_drained.set()
+
+        def predict(kind: str, observations: list[Observation]) -> list[object]:
+            raise AssertionError((kind, observations))
+
+        slow_parent, slow_child = Pipe()
+        fast_parent, fast_child = Pipe()
+        with slow_parent, fast_parent:
+            slow = Thread(target=worker, args=(slow_child, slow_games), kwargs={"slow": True}, daemon=True)
+            fast = Thread(target=worker, args=(fast_child, fast_games), kwargs={"slow": False}, daemon=True)
+            slow.start()
+            fast.start()
+            actors: dict[PipeEndpoint, BaseProcess] = {slow_parent: current_process(), fast_parent: current_process()}
+            stats = collect_games(actors, predict, SearchConfig(), games=5, max_batch=1, batch_wait=0)
+            slow.join(timeout=1)
+            fast.join(timeout=1)
+
+        self.assertEqual(slow_games, [0])
+        self.assertEqual(fast_games, [1, 2, 3, 4])
+        self.assertEqual(stats["games"], 5)
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@ def label_game(trajectory: Iterable[_Position], side0_value: float) -> list[Samp
     return [Sample(obs, player, policy, player_value(side0_value, player)) for obs, player, policy in trajectory]
 
 
-def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range, max_moves: int) -> None:
+def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int) -> None:
     """Run successive batches in one VCMI instance, using parent-side inference."""
     from vcmi_gym.envs.v16.battle_session import BattleSession
     from vcmi_gym.envs.v16.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
@@ -111,7 +111,7 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
     with conn:
         while True:
             try:
-                config, mode, profile = cast(tuple[SearchConfig, str, bool], conn.recv())
+                config, mode, profile, game_index = cast(tuple[SearchConfig, str, bool, int | None], conn.recv())
             except EOFError:
                 break
 
@@ -119,7 +119,7 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
             search_profile = SearchProfile() if profile else None
             inference_roundtrip_seconds = 0.0
             inference_requests = 0
-            for game_index in indices:
+            while game_index is not None:
                 decision = session.decision if first_game else session.reset()
                 first_game = False
                 start_values = army_values(decision)
@@ -165,6 +165,8 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
                 else:
                     stats.wins += winner == candidate_side
                     stats.losses += winner != -1 and winner != candidate_side
+                    conn.send(("game", ()))
+                game_index = cast(int | None, conn.recv())
             timings = (
                 {}
                 if search_profile is None
@@ -181,12 +183,12 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
 
 @contextmanager
 def game_workers(
-    env_kwargs: dict[str, object], *, games: int, workers: int, max_moves: int
+    env_kwargs: dict[str, object], *, workers: int, max_moves: int
 ) -> Generator[dict[PipeEndpoint, BaseProcess]]:
     """Own one VCMI process per worker for the lifetime of the pool."""
     seed = env_kwargs["seed"]
     assert isinstance(seed, int), seed
-    assert 1 <= workers <= games, (workers, games)
+    assert workers >= 1, workers
     ctx = mp.get_context("spawn")
     actors: dict[PipeEndpoint, BaseProcess] = {}
     completed = False
@@ -195,7 +197,7 @@ def game_workers(
             parent, child = ctx.Pipe()
             worker = ctx.Process(
                 target=play_games,
-                args=(child, dict(env_kwargs, seed=seed + i), range(i, games, workers), max_moves),
+                args=(child, dict(env_kwargs, seed=seed + i), max_moves),
                 daemon=True,
             )
             with child:
@@ -223,6 +225,7 @@ def collect_games(
     predict: Predict,
     config: SearchConfig,
     *,
+    games: int,
     max_batch: int,
     batch_wait: float,
     mode: str = "selfplay",
@@ -237,15 +240,27 @@ def collect_games(
         "policy": ("policy", "baseline"),
         "search": ("policy_value", "baseline"),
     }[mode]
-    for conn in actors:
-        conn.send((config, mode, profile))
+    assert 1 <= len(actors) <= games, (len(actors), games)
+    pending = iter(range(games))
+    # Arena modes use identical worker/side assignments for comparability.
+    assignments = {
+        conn: pending if mode == "selfplay" else iter(range(i, games, len(actors))) for i, conn in enumerate(actors)
+    }
+
+    def dispatch(conn: PipeEndpoint, samples: Iterable[Sample]) -> None:
+        conn.send(next(assignments[conn], None))
+        if on_game is not None:
+            on_game(samples)
+
+    for conn, assigned in assignments.items():
+        conn.send((config, mode, profile, next(assigned)))
     summaries, inference = serve_inference(
         actors,
         predict,
         max_batch=max_batch,
         batch_wait=batch_wait,
         kinds=kinds,
-        on_game=on_game,
+        on_game=dispatch,
         on_progress=on_progress,
         progress_interval=progress_interval,
     )
@@ -256,7 +271,8 @@ def collect_games(
         for key in counters[0]
         if key != "efficiency_sum"
     }
-    stats["mean_efficiency"] = sum(s["efficiency_sum"] for s in counters) / sum(s["games"] for s in counters)
+    assert stats["games"] == games, (stats["games"], games)
+    stats["mean_efficiency"] = sum(s["efficiency_sum"] for s in counters) / games
     stats["inference"] = {kind: asdict(s) for kind, s in inference.items()}
     if profile:
         timings = [timings for _, timings in reports]

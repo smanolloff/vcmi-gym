@@ -143,7 +143,7 @@ def serve_inference[Game](
     max_batch: int,
     batch_wait: float,
     kinds: Sequence[str] = ("policy", "value"),
-    on_game: Callable[[Iterable[Game]], None] | None = None,
+    on_game: Callable[[PipeEndpoint, Iterable[Game]], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     progress_interval: float = 10.0,
 ) -> tuple[list[object], dict[str, InferenceStats]]:
@@ -173,7 +173,7 @@ def serve_inference[Game](
                     del active[conn]
                 elif kind == "game":
                     assert on_game is not None
-                    on_game(cast("list[Game]", payload))
+                    on_game(conn, cast("Iterable[Game]", payload))
                 else:
                     request_obs = cast("list[Observation]", payload)
                     assert kind in requests and request_obs, (kind, len(request_obs))

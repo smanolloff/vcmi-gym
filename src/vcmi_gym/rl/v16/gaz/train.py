@@ -37,6 +37,7 @@ class _TrainingArgs(Protocol):
     workers: int
     simulations: int
     root_actions: int
+    root_only_checkpointing: bool
     depth: int
     gumbel_scale: float
     max_moves: int
@@ -139,7 +140,13 @@ def train(args: _TrainingArgs) -> None:
         rng.bit_generator.state = saved["rng"]
         start_iteration = saved["iteration"]
 
-    config = SearchConfig(args.simulations, args.root_actions, args.depth, args.gumbel_scale)
+    config = SearchConfig(
+        args.simulations,
+        args.root_actions,
+        args.depth,
+        args.gumbel_scale,
+        root_only_checkpointing=args.root_only_checkpointing,
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     batch_kwargs: _BatchOptions = {
         "max_batch": args.inference_batch,
@@ -168,12 +175,13 @@ def train(args: _TrainingArgs) -> None:
                 )
 
             with game_workers(
-                eval_args, games=args.eval_games, workers=min(args.workers, args.eval_games), max_moves=args.max_moves
+                eval_args, workers=min(args.workers, args.eval_games), max_moves=args.max_moves
             ) as actors:
                 results[mode] = collect_games(
                     actors,
                     arena_predict,
                     eval_config,
+                    games=args.eval_games,
                     mode=mode,
                     on_progress=arena_progress if interval else None,
                     progress_interval=interval,
@@ -187,7 +195,7 @@ def train(args: _TrainingArgs) -> None:
         report(f"Resuming after iteration {start_iteration} from {args.resume}")
     report(f"Starting {args.workers} self-play workers")
     start = perf_counter()
-    with game_workers(actor_args, games=args.games, workers=args.workers, max_moves=args.max_moves) as actors:
+    with game_workers(actor_args, workers=args.workers, max_moves=args.max_moves) as actors:
 
         def run_iteration(iteration: int, start: float) -> None:
             prefix = f"Iteration {iteration}/{end_iteration}"
@@ -211,6 +219,7 @@ def train(args: _TrainingArgs) -> None:
                 actors,
                 predictor,
                 config,
+                games=args.games,
                 profile=args.profile,
                 on_game=record_game,
                 on_progress=selfplay_progress if interval else None,
@@ -280,10 +289,13 @@ def main() -> None:
 
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--iterations", type=int, default=1, help="additional collect/learn iterations")
-    parser.add_argument("--games", type=int, default=4, help="self-play battles per iteration")
+    parser.add_argument("--games", type=int, default=4, help="self-play battles to queue per iteration")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--simulations", type=int, default=16)
     parser.add_argument("--root-actions", type=int, default=8)
+    parser.add_argument(
+        "--root-only-checkpointing", action="store_true", help="save only the root and replay paths to expand the tree"
+    )
     parser.add_argument("--depth", type=int, default=8, help="maximum actions from the root per simulation")
     parser.add_argument("--gumbel-scale", type=float, default=1.0)
     parser.add_argument("--max-moves", type=int, default=0, help="additional per-battle action cutoff; 0 disables it")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from typing import TYPE_CHECKING, NamedTuple, cast
+from unittest.mock import patch
 
 import numpy as np
 from numpy.typing import NDArray
@@ -115,6 +116,27 @@ class TreeTest(unittest.TestCase):
         self.assertFalse(battle.active)
         self.assertFalse(battle.step(battle.decision.id, found.action).terminal)
 
+    def test_root_only_replays_prefixes_without_changing_the_search_result(self) -> None:
+        """Use one snapshot and count repeated edges separately from expansions."""
+        positions: dict[str, tuple[int | None, dict[int, str]]] = {
+            "root": (0, {51: "same", 33: "other"}),
+            "same": (0, {9: "0.6"}),
+            "other": (1, {9: "0.2"}),
+            "0.6": (None, {}),
+            "0.2": (None, {}),
+        }
+        normal = tree_search(Session(positions), evaluate, terminal_value, None, SearchConfig(8, 2, 4, 0))
+        battle = Session(positions)
+        profile = SearchProfile()
+        config = SearchConfig(8, 2, 4, 0, root_only_checkpointing=True)
+        replay = tree_search(battle, evaluate, terminal_value, None, config, profile=profile)
+        self.assertEqual(battle.actions, [51, 33, 51, 9, 33, 9])
+        self.assertEqual(profile.checkpoints, 1)
+        self.assertEqual((profile.speculative_steps, profile.replayed_steps), (6, 2))
+        self.assertEqual((replay.action, replay.depth_reached), (normal.action, normal.depth_reached))
+        np.testing.assert_array_equal(replay.root_visits, normal.root_visits)
+        np.testing.assert_array_equal(replay.action_weights, normal.action_weights)
+
     def test_halving_reallocates_budget_to_survivors_but_weights_all_legal_actions(self) -> None:
         """Stop sampling eliminated actions without removing them from the target."""
         battle = Session(
@@ -164,6 +186,20 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(found.depth_reached, 1)
         self.assertEqual(battle.actions, [12, 15])
         self.assertEqual(profile.checkpoints, 1)
+
+    def test_rejects_a_changed_final_root_before_returning_an_action(self) -> None:
+        """A failed final rewind must not pass a cached action to the caller."""
+        battle = Session({"root": (0, {12: "0", 15: "0"}), "0": (None, {})})
+        finish = battle.end_search
+
+        def wrong_player(position: str) -> _Decision:
+            return finish(position)._replace(player=1)
+
+        with (
+            patch.object(battle, "end_search", side_effect=wrong_player),
+            self.assertRaisesRegex(AssertionError, "Restored checkpoint changed the player or legal actions"),
+        ):
+            tree_search(battle, evaluate, terminal_value, None, SearchConfig(2, 2, 2, 0))
 
     def test_only_action_has_one_hot_target_without_search(self) -> None:
         """Skip simulation for a forced move."""

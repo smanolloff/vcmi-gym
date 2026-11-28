@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from itertools import pairwise
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, SupportsFloat, cast
 
@@ -57,7 +58,7 @@ class TreeSession[DecisionT: Decision, Checkpoint](Protocol):
         """Rewind and return the newly published decision."""
         ...
 
-    def end_search(self, checkpoint: Checkpoint, /) -> object:
+    def end_search(self, checkpoint: Checkpoint, /) -> DecisionT:
         """Rewind to the real battle and release the checkpoint."""
         ...
 
@@ -72,6 +73,7 @@ class SearchConfig:
     gumbel_scale: float = 1.0
     c_visit: float = 50.0
     c_scale: float = 0.1
+    root_only_checkpointing: bool = False
 
 
 @dataclass
@@ -83,6 +85,7 @@ class SearchProfile:
     restores: int = 0
     restore_seconds: float = 0.0
     speculative_steps: int = 0
+    replayed_steps: int = 0
     speculative_step_seconds: float = 0.0
 
 
@@ -175,6 +178,69 @@ def capture[DecisionT: Decision, Checkpoint](
     return checkpoint
 
 
+def assert_restored[Checkpoint](
+    decision: Decision, node: Node[Checkpoint], replay_path: list[int] | None = None
+) -> None:
+    """Check that a restored or replayed decision still addresses the saved action slots."""
+    ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
+    assert decision.player == node.player and np.array_equal(ids, node.action_ids), (
+        "Restored checkpoint changed the player or legal actions"
+        if replay_path is None
+        else f"Replayed tree path {replay_path} changed the player or legal actions",
+        decision.player,
+        node.player,
+        ids,
+        node.action_ids,
+    )
+
+
+def speculative_step[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint], decision: DecisionT, action: int, profile: SearchProfile | None
+) -> DecisionT:
+    """Execute one simulated action and optionally record its cost."""
+    started = perf_counter() if profile is not None else 0.0
+    result = session.step(decision.id, action)
+    if profile is not None:
+        profile.speculative_step_seconds += perf_counter() - started
+        profile.speculative_steps += 1
+    return result
+
+
+def expansion_parent[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    current: Node[Checkpoint] | None,
+    path: list[tuple[Node[Checkpoint], int]],
+    config: SearchConfig,
+    profile: SearchProfile | None,
+) -> DecisionT:
+    """Reach the next unexplored edge, optionally replaying its prefix from the root."""
+    parent, _ = path[-1]
+    if current is parent:
+        return session.decision
+    saved, _ = path[0] if config.root_only_checkpointing else path[-1]
+    if current is saved:
+        decision = session.decision
+    else:
+        checkpoint = saved.checkpoint
+        assert checkpoint is not None, "Missing checkpoint for expansion"
+        started = perf_counter() if profile is not None else 0.0
+        decision = session.restore(checkpoint)
+        if profile is not None:
+            profile.restore_seconds += perf_counter() - started
+            profile.restores += 1
+        assert_restored(decision, saved)
+    if config.root_only_checkpointing:
+        actions: list[int] = []
+        for (node, slot), (expected, _) in pairwise(path):
+            action = node.action_ids.item(slot)
+            actions.append(action)
+            decision = speculative_step(session, decision, action, profile)
+            if profile is not None:
+                profile.replayed_steps += 1
+            assert_restored(decision, expected, actions)
+    return decision
+
+
 def simulate[DecisionT: Decision, Checkpoint](
     session: TreeSession[DecisionT, Checkpoint],
     current: Node[Checkpoint] | None,
@@ -185,38 +251,21 @@ def simulate[DecisionT: Decision, Checkpoint](
     config: SearchConfig,
     profile: SearchProfile | None = None,
 ) -> tuple[int, Node[Checkpoint] | None]:
-    """Traverse cached edges in Python and step the simulator only on expansion."""
+    """Traverse cached edges and expand at most one new edge per simulation."""
     path: list[tuple[Node[Checkpoint], int]] = []
     while True:
         path.append((node, slot))
         child = node.children.get(slot)
         if child is None:
-            if current is not node:
-                checkpoint = node.checkpoint
-                assert checkpoint is not None, "Missing checkpoint at expansion parent"
-                started = perf_counter() if profile is not None else 0.0
-                decision = session.restore(checkpoint)
-                if profile is not None:
-                    profile.restore_seconds += perf_counter() - started
-                    profile.restores += 1
-                ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
-                assert decision.player == node.player and np.array_equal(ids, node.action_ids), (
-                    "Restored checkpoint changed the player or legal actions",
-                    decision.player,
-                    node.player,
-                    ids,
-                    node.action_ids,
-                )
-            else:
-                decision = session.decision
-            started = perf_counter() if profile is not None else 0.0
-            decision = session.step(decision.id, node.action_ids.item(slot))
-            if profile is not None:
-                profile.speculative_step_seconds += perf_counter() - started
-                profile.speculative_steps += 1
+            decision = expansion_parent(session, current, path, config, profile)
+            decision = speculative_step(session, decision, node.action_ids.item(slot), profile)
             score = terminal_value(decision, len(path))
             if score is None:
-                checkpoint = capture(session, profile) if len(path) < config.max_depth else None
+                checkpoint = (
+                    capture(session, profile)
+                    if not config.root_only_checkpointing and len(path) < config.max_depth
+                    else None
+                )
                 child = current = make_node(decision, evaluate, checkpoint)
             else:
                 assert -1 <= score <= 1, score
@@ -299,10 +348,11 @@ def tree_search[DecisionT: Decision, Checkpoint](
             run(winner)
     finally:
         started = perf_counter() if profile is not None else 0.0
-        session.end_search(checkpoint)
+        restored_root = session.end_search(checkpoint)
         if profile is not None:
             profile.restore_seconds += perf_counter() - started
             profile.restores += 1
 
+    assert_restored(restored_root, root)
     weights = softmax(improved_logits(root, config))
     return TreeResult(root.action_ids.item(winner), root.action_ids, weights, root.visits, depth_reached)
