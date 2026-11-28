@@ -33,7 +33,18 @@ class InferenceStats:
     seconds: float = 0.0
 
 
-def graph_batch(observations: Sequence[Observation], device: str) -> HeteroData:
+@dataclass
+class InferenceProfile:
+    """Wall-time breakdown for the predictor, plus CUDA stream forward time."""
+
+    collation_seconds: float = 0.0
+    transfer_seconds: float = 0.0
+    forward_host_seconds: float = 0.0
+    readback_seconds: float = 0.0
+    cuda_forward_seconds: float = 0.0
+
+
+def graph_batch(observations: Sequence[Observation], device: str | None) -> HeteroData:
     """Batch observations as PyG graphs on the model's device."""
     from ..gnn_model import batch_observations
 
@@ -52,9 +63,10 @@ def policy_value(model: GNNModel, batch: HeteroData) -> tuple[ActionRows, Tensor
 class GNNInference:
     """Run batched policy and value inference on a single GNN."""
 
-    def __init__(self, model: GNNModel, device: str) -> None:
+    def __init__(self, model: GNNModel, device: str, *, profile: InferenceProfile | None = None) -> None:
         self.model: GNNModel = model
         self.device: str = device
+        self.profile: InferenceProfile | None = profile
 
     def __call__(self, kind: str, observations: list[Observation]) -> Prediction:
         """Return predictions in observation order, preserving each graph's action count."""
@@ -62,26 +74,61 @@ class GNNInference:
 
         from ..gnn_model import add_action_active_local_ids
 
+        profile = self.profile
         with torch.inference_mode():
-            batch = graph_batch(observations, self.device)
+            if profile is None:
+                batch = graph_batch(observations, self.device)
+            else:
+                started = perf_counter()
+                batch = graph_batch(observations, None)
+                transferred = perf_counter()
+                batch = batch.to(self.device)
+                profile.collation_seconds += transferred - started
+                profile.transfer_seconds += perf_counter() - transferred
+
+            stream = (
+                torch.cuda.current_stream(self.device)
+                if profile is not None and torch.device(self.device).type == "cuda"
+                else None
+            )
+            cuda_events = None
+            if stream is not None:
+                cuda_events = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                cuda_events[0].record(stream)
+
+            started = perf_counter() if profile is not None else 0.0
+            logits = values = None
             if kind == "value":
-                return cast(NDArray[np.float32], self.model.forward_value(batch).flatten().float().cpu().numpy())
-            values = None
-            if kind == "policy_value":
+                values = self.model.forward_value(batch).flatten().float()
+            elif kind == "policy_value":
                 (logits, _, _, _), values = policy_value(self.model, batch)
             else:
                 assert kind == "policy", kind
                 add_action_active_local_ids(batch)
                 logits, _, _, _ = self.model.forward_action_logits(batch)
 
+            if cuda_events is not None:
+                cuda_events[1].record(stream)
+            readback_started = perf_counter() if profile is not None else 0.0
+            if profile is not None:
+                profile.forward_host_seconds += readback_started - started
+
+            flat_logits = None if logits is None else cast(NDArray[np.float32], logits.float().cpu().numpy())
+            flat_values = None if values is None else cast(NDArray[np.float32], values.cpu().numpy())
+            if profile is not None:
+                profile.readback_seconds += perf_counter() - readback_started
+                if cuda_events is not None:
+                    # The blocking readback already waited for the forward event.
+                    profile.cuda_forward_seconds += cuda_events[0].elapsed_time(cuda_events[1]) / 1000.0
+
+            if flat_logits is None:
+                assert flat_values is not None, kind
+                return flat_values
             # v16 concatenates active action rows in observation order.
             ends = np.cumsum([len(cast(NDArray[np.intp], obs["active_action_ids"])) for obs in observations])
-            flat_logits = cast(NDArray[np.float32], logits.float().cpu().numpy())
             assert ends[-1] == len(flat_logits), (ends[-1], len(flat_logits))
             result = np.split(flat_logits, ends[:-1])
-            if values is not None:
-                return list(zip(result, values.cpu().numpy(), strict=True))
-            return result
+            return result if flat_values is None else list(zip(result, flat_values, strict=True))
 
 
 class _Worker(Protocol):

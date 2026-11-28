@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, SupportsFloat, cast
 
 import numpy as np
@@ -71,6 +72,17 @@ class SearchConfig:
     gumbel_scale: float = 1.0
     c_visit: float = 50.0
     c_scale: float = 0.1
+
+
+@dataclass
+class SearchProfile:
+    """Worker wall time spent in speculative simulator calls."""
+
+    checkpoint_seconds: float = 0.0
+    restores: int = 0
+    restore_seconds: float = 0.0
+    speculative_steps: int = 0
+    speculative_step_seconds: float = 0.0
 
 
 @dataclass
@@ -156,12 +168,17 @@ def simulate[DecisionT: Decision, Checkpoint](
     evaluate: Evaluate,
     terminal_value: Callable[[DecisionT, int], float | None],
     config: SearchConfig,
+    profile: SearchProfile | None = None,
 ) -> int:
     """Explore one path and back up its value from each acting player's perspective."""
     path: list[tuple[Node, int]] = []
     while True:
         path.append((node, slot))
+        started = perf_counter() if profile is not None else 0.0
         decision = session.step(decision.id, int(node.action_ids[slot]))
+        if profile is not None:
+            profile.speculative_step_seconds += perf_counter() - started
+            profile.speculative_steps += 1
         score = terminal_value(decision, len(path))
         if score is not None:
             assert -1 <= score <= 1, score
@@ -198,6 +215,8 @@ def tree_search[DecisionT: Decision, Checkpoint](
     terminal_value: Callable[[DecisionT, int], float | None],
     rng: GumbelRNG | None,
     config: SearchConfig,
+    *,
+    profile: SearchProfile | None = None,
 ) -> TreeResult:
     """
     Search and rewind without committing a move.
@@ -223,14 +242,23 @@ def tree_search[DecisionT: Decision, Checkpoint](
         noise = np.zeros(ids.size)
     k = min(config.max_considered_actions, config.simulations, ids.size)
     candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
+    started = perf_counter() if profile is not None else 0.0
     checkpoint = session.checkpoint()
+    if profile is not None:
+        profile.checkpoint_seconds += perf_counter() - started
     remaining = config.simulations
     depth_reached = 0
 
     def run(slot: int | np.intp) -> None:
         nonlocal depth_reached, remaining
-        current = decision if remaining == config.simulations else session.restore(checkpoint)
-        depth = simulate(session, current, root, int(slot), evaluate, terminal_value, config)
+        current = decision
+        if remaining != config.simulations:
+            restore_started = perf_counter() if profile is not None else 0.0
+            current = session.restore(checkpoint)
+            if profile is not None:
+                profile.restore_seconds += perf_counter() - restore_started
+                profile.restores += 1
+        depth = simulate(session, current, root, int(slot), evaluate, terminal_value, config, profile)
         depth_reached = max(depth_reached, depth)
         remaining -= 1
 
@@ -250,7 +278,11 @@ def tree_search[DecisionT: Decision, Checkpoint](
         while remaining:
             run(winner)
     finally:
+        started = perf_counter() if profile is not None else 0.0
         session.end_search(checkpoint)
+        if profile is not None:
+            profile.restore_seconds += perf_counter() - started
+            profile.restores += 1
 
     weights = softmax(improved_logits(root, config))
     return TreeResult(root.action_ids.item(winner), root.action_ids, weights, root.visits, depth_reached)

@@ -1,10 +1,13 @@
 """Exercise graph batching and the v16 GNN on CPU without VCMI."""
 
 import unittest
+from typing import cast
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 
+from .gaz.inference import GNNInference, InferenceProfile
 from .gnn_model import EdgeKey, FeatureSpec, GNNModel, Observation, add_action_active_local_ids, batch_observations
 
 
@@ -44,7 +47,8 @@ class GNNModelTest(unittest.TestCase):
             "value_head_hidden_channels": 4,
         }
         model = GNNModel(node_types, edge_types, config).eval()
-        batch = batch_observations([_observation(3, [2, 0]), _observation(2, [1])], "cpu")
+        observations = [_observation(3, [2, 0]), _observation(2, [1])]
+        batch = batch_observations(observations, "cpu")
         add_action_active_local_ids(batch)
 
         with torch.inference_mode():
@@ -61,3 +65,12 @@ class GNNModelTest(unittest.TestCase):
             self.assertIn(int(chosen[0]), (0, 2))
             self.assertEqual(int(chosen[1]), 1)
             torch.testing.assert_close(model.forward_policy(batch, b_action=chosen)[1], log_probs)
+
+        profile = InferenceProfile()
+        predict = GNNInference(model, "cpu", profile=profile)
+        predicted = cast(list[tuple[NDArray[np.float32], np.float32]], predict("policy_value", observations))
+        np.testing.assert_allclose(np.concatenate([part for part, _ in predicted]), logits.numpy())
+        np.testing.assert_allclose([score for _, score in predicted], values.flatten().tanh().numpy())
+        self.assertGreater(profile.collation_seconds, 0)
+        self.assertGreater(profile.forward_host_seconds, 0)
+        self.assertEqual(profile.cuda_forward_seconds, 0)

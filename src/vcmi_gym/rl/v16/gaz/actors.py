@@ -8,13 +8,14 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from multiprocessing.process import BaseProcess
+from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .inference import PipeEndpoint, Predict, serve_inference
-from .tree import SearchConfig, player_value, tree_search
+from .tree import SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
     from vcmi_gym.envs.v16.battle_session import BattleDecision
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from ..gnn_model import Observation
 
 type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64]]
+type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float]]
 
 
 @dataclass(frozen=True)
@@ -73,8 +75,13 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
     first_game = True
 
     def request(kind: str, obs: Observation) -> object:
+        nonlocal inference_roundtrip_seconds, inference_requests
+        started = perf_counter() if profile else 0.0
         conn.send((kind, [obs]))
         (answer,) = cast(list[object], conn.recv())
+        if profile:
+            inference_roundtrip_seconds += perf_counter() - started
+            inference_requests += 1
         return answer
 
     def evaluate(obs: Observation) -> tuple[NDArray[np.float32], np.float32]:
@@ -104,11 +111,14 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
     with conn:
         while True:
             try:
-                config, mode = cast(tuple[SearchConfig, str], conn.recv())
+                config, mode, profile = cast(tuple[SearchConfig, str, bool], conn.recv())
             except EOFError:
                 break
 
             stats = ActorStats()
+            search_profile = SearchProfile() if profile else None
+            inference_roundtrip_seconds = 0.0
+            inference_requests = 0
             for game_index in indices:
                 decision = session.decision if first_game else session.reset()
                 first_game = False
@@ -125,7 +135,7 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
                     assert player is not None, decision.id
                     action_ids = obs["active_action_ids"]
                     if mode == "selfplay" or (mode == "search" and player == candidate_side):
-                        found = tree_search(session, evaluate, search_value, rng, config)
+                        found = tree_search(session, evaluate, search_value, rng, config, profile=search_profile)
                         action = found.action
                         stats.simulations += int(found.root_visits.sum())
                         stats.max_depth = max(stats.max_depth, found.depth_reached)
@@ -155,7 +165,16 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], indices: range
                 else:
                     stats.wins += winner == candidate_side
                     stats.losses += winner != -1 and winner != candidate_side
-            conn.send(("done", asdict(stats)))
+            timings = (
+                {}
+                if search_profile is None
+                else asdict(search_profile)
+                | {
+                    "inference_roundtrip_seconds": inference_roundtrip_seconds,
+                    "inference_requests": inference_requests,
+                }
+            )
+            conn.send(("done", (asdict(stats), timings)))
     # A worker owns native process-global VCMI state and threads.
     os._exit(0)
 
@@ -210,6 +229,7 @@ def collect_games(
     on_game: Callable[[Iterable[Sample]], None] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     progress_interval: float = 10.0,
+    profile: bool = False,
 ) -> dict[str, object]:
     """Run one batch, leaving the workers idle after their final summaries."""
     kinds = {
@@ -218,7 +238,7 @@ def collect_games(
         "search": ("policy_value", "baseline"),
     }[mode]
     for conn in actors:
-        conn.send((config, mode))
+        conn.send((config, mode, profile))
     summaries, inference = serve_inference(
         actors,
         predict,
@@ -229,7 +249,8 @@ def collect_games(
         on_progress=on_progress,
         progress_interval=progress_interval,
     )
-    counters = cast(list[dict[str, int | float]], summaries)
+    reports = cast(list[_WorkerSummary], summaries)
+    counters = [counters for counters, _ in reports]
     stats: dict[str, object] = {
         key: (max if key == "max_depth" else sum)(s[key] for s in counters)
         for key in counters[0]
@@ -237,4 +258,7 @@ def collect_games(
     }
     stats["mean_efficiency"] = sum(s["efficiency_sum"] for s in counters) / sum(s["games"] for s in counters)
     stats["inference"] = {kind: asdict(s) for kind, s in inference.items()}
+    if profile:
+        timings = [timings for _, timings in reports]
+        stats["worker_profile"] = {key: sum(s[key] for s in timings) for key in timings[0]}
     return stats

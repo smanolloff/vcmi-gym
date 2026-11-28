@@ -66,13 +66,13 @@ def to_hdata_list(b_obs: Iterable[Observation], b_done: Iterable[Tensor]) -> lis
     return [to_hdata(obs, done) for obs, done in zip(b_obs, b_done, strict=True)]
 
 
-def batch_observations(observations: Sequence[Observation], device: str) -> HeteroData:
+def batch_observations(observations: Sequence[Observation], device: str | None) -> HeteroData:
     """Batch observations on the inference device."""
     graphs: list[BaseData] = list(to_hdata_list(observations, torch.zeros(len(observations), dtype=torch.bool)))
     batch = Batch.from_data_list(graphs)
     # PyG creates a Batch subclass of the input graph type at runtime.
     assert isinstance(batch, HeteroData), type(batch)
-    return batch.to(device)
+    return batch if device is None else batch.to(device)
 
 
 def add_action_active_local_ids(hdata_batch: HeteroData) -> None:

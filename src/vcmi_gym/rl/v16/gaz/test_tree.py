@@ -10,7 +10,7 @@ from numpy.typing import NDArray
 
 from .actors import army_efficiency, label_game
 from .test_gaz import FixedNoise
-from .tree import SearchConfig, make_node, simulate, tree_search
+from .tree import SearchConfig, SearchProfile, make_node, simulate, tree_search
 
 if TYPE_CHECKING:
     from ..gnn_model import Observation
@@ -99,8 +99,12 @@ class TreeTest(unittest.TestCase):
         )
         start_id = battle.decision.id
         config = SearchConfig(simulations=8, max_considered_actions=2, gumbel_scale=0)
-        found = tree_search(battle, evaluate, terminal_value, None, config)
+        profile = SearchProfile()
+        found = tree_search(battle, evaluate, terminal_value, None, config, profile=profile)
 
+        self.assertEqual(profile.restores, config.simulations)
+        self.assertEqual(profile.speculative_steps, len(battle.actions))
+        self.assertGreater(profile.speculative_steps, config.simulations)
         self.assertEqual(found.action, 51)
         self.assertEqual(found.depth_reached, 2)
         self.assertEqual(found.root_visits.tolist(), [4, 4])

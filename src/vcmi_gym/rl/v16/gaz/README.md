@@ -22,6 +22,15 @@ Use `--device cuda` on a CUDA machine. Omit `--weights` to initialize randomly. 
 - **Checkpoints:** `latest.pt` is a bare GNN state dict. `trainer.pt` also contains the optimizer, learner RNG, and completed iteration. Pass `--resume data/v16/gaz/trainer.pt` to continue; replay is refilled rather than loaded. Worker RNG state is not saved, so resuming does not reproduce the battle or search RNG streams of an uninterrupted run. If using the arena after resume, pass the same initial `--weights` to keep the original opponent.
 - **Evaluation:** `--eval-games` optionally plays a side-balanced set per mode against the frozen initial policy: greedy new policy vs. initial policy, and new search vs. initial policy. Arena search disables Gumbel noise. Metrics report completed games, cutoffs, inference, and `mean_efficiency`. Self-play uses side 0's perspective (`wins` and `losses` mean side 0 and side 1 wins); both arena modes use the candidate's perspective. The separate `vcmi_gym.tools.arena` CLI also prints mean terminal army efficiency alongside win rate against opponents such as BattleAI.
 
+## Profile self-play
+
+Add `--profile --eval-games 0` to a short training run. Each iteration adds two objects under `selfplay` in the JSON:
+
+- `inference_profile`: host wall time for graph collation, device transfer, forward calls (including action indexing), and result readback. On CUDA, `cuda_forward_seconds` is a stream-event interval for the forward; it overlaps the host timings and can include kernel launch gaps. Readback may include waiting for CUDA. Do not add the CUDA interval to the host timings.
+- `worker_profile`: checkpoint capture, root restores (including the final rewind), speculative simulator steps, and inference round trips (send through reply), with counts for restores, steps, and requests. The times are **sums across workers**, not self-play wall time. Round trips include server processing and batching, so they are not an IPC-only measurement.
+
+Compare with `selfplay.seconds` and `selfplay.inference.policy_value` for wall time and batch sizes. Profiling is off by default and does not instrument learner updates or arena games.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.

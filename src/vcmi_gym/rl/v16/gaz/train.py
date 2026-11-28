@@ -8,14 +8,14 @@ import sys
 from collections import deque
 from collections.abc import Iterable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from .actors import Sample, collect_games, game_workers
-from .inference import GNNInference, Prediction
+from .inference import GNNInference, InferenceProfile, Prediction
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -47,6 +47,7 @@ class _TrainingArgs(Protocol):
     inference_batch: int
     batch_wait_ms: float
     progress_interval: float
+    profile: bool
     torch_threads: int
     eval_games: int
     env_index: int
@@ -204,16 +205,21 @@ def train(args: _TrainingArgs) -> None:
                     f"{workers} active workers ({perf_counter() - start:.1f}s)"
                 )
 
+            profile = InferenceProfile() if args.profile else None
+            predictor = inference if profile is None else GNNInference(model, args.device, profile=profile)
             collection = collect_games(
                 actors,
-                inference,
+                predictor,
                 config,
+                profile=args.profile,
                 on_game=record_game,
                 on_progress=selfplay_progress if interval else None,
                 progress_interval=interval,
                 **batch_kwargs,
             )
             collection["seconds"] = perf_counter() - start
+            if profile is not None:
+                collection["inference_profile"] = asdict(profile)
             report(f"{prefix} learner: starting {args.updates} updates with {len(replay):,} replay positions")
             learner_start = perf_counter()
             next_update_report = learner_start + interval
@@ -291,6 +297,7 @@ def main() -> None:
     parser.add_argument(
         "--progress-interval", type=float, default=10.0, help="seconds between stderr updates; 0 disables them"
     )
+    parser.add_argument("--profile", action="store_true", help="include self-play timing breakdowns in iteration JSON")
     parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode vs initial policy")
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
