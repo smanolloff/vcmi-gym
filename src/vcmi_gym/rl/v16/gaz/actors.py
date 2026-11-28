@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .inference import PipeEndpoint, Predict, serve_inference
-from .tree import SearchConfig, SearchProfile, player_value, tree_search
+from .tree import LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
     from vcmi_gym.envs.v16.battle_session import BattleDecision
@@ -74,18 +74,22 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
     session = BattleSession(controllers=None, **env_kwargs)
     first_game = True
 
-    def request(kind: str, obs: Observation) -> object:
+    def request(kind: str, observations: list[Observation]) -> list[object]:
         nonlocal inference_roundtrip_seconds, inference_requests
         started = perf_counter() if profile else 0.0
-        conn.send((kind, [obs]))
-        (answer,) = cast(list[object], conn.recv())
+        conn.send((kind, observations))
+        answers = cast(list[object], conn.recv())
         if profile:
             inference_roundtrip_seconds += perf_counter() - started
             inference_requests += 1
-        return answer
+        return answers
 
-    def evaluate(obs: Observation) -> tuple[NDArray[np.float32], np.float32]:
-        return cast(tuple[NDArray[np.float32], np.float32], request("policy_value", obs))
+    def evaluate_batch(observations: list[Observation]) -> list[LeafPrediction]:
+        return cast("list[LeafPrediction]", request("policy_value", observations))
+
+    def evaluate(obs: Observation) -> LeafPrediction:
+        (prediction,) = evaluate_batch([obs])
+        return prediction
 
     def result(decision: BattleDecision, ply: int) -> tuple[int | None, bool]:
         fields = Global.decode_one(cast(NDArray[np.float32], decision.observation["nodes"]["Global"][0]))
@@ -135,7 +139,15 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
                     assert player is not None, decision.id
                     action_ids = obs["active_action_ids"]
                     if mode == "selfplay" or (mode == "search" and player == candidate_side):
-                        found = tree_search(session, evaluate, search_value, rng, config, profile=search_profile)
+                        found = tree_search(
+                            session,
+                            evaluate,
+                            search_value,
+                            rng,
+                            config,
+                            evaluate_batch=evaluate_batch,
+                            profile=search_profile,
+                        )
                         action = found.action
                         stats.simulations += int(found.root_visits.sum())
                         stats.max_depth = max(stats.max_depth, found.depth_reached)
@@ -146,7 +158,7 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
                         action = action_ids.item(0)
                     else:
                         kind = "policy" if player == candidate_side else "baseline"
-                        logits = cast(NDArray[np.float32], request(kind, obs))
+                        (logits,) = cast(list[NDArray[np.float32]], request(kind, [obs]))
                         action = action_ids.item(np.argmax(logits))
 
                     decision = session.step(session.decision.id, action)

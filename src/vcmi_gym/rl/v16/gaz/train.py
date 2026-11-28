@@ -38,6 +38,7 @@ class _TrainingArgs(Protocol):
     simulations: int
     root_actions: int
     root_only_checkpointing: bool
+    root_batching: bool
     depth: int
     gumbel_scale: float
     max_moves: int
@@ -146,6 +147,7 @@ def train(args: _TrainingArgs) -> None:
         args.depth,
         args.gumbel_scale,
         root_only_checkpointing=args.root_only_checkpointing,
+        root_batching=args.root_batching,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     batch_kwargs: _BatchOptions = {
@@ -293,6 +295,12 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--simulations", type=int, default=16)
     parser.add_argument("--root-actions", type=int, default=8)
+    parser.add_argument(
+        "--root-batching",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="evaluate the first wave of root candidates together (enabled by default)",
+    )
     parser.add_argument(
         "--root-only-checkpointing", action="store_true", help="save only the root and replay paths to expand the tree"
     )

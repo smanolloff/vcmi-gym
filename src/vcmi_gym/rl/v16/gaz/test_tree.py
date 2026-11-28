@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 
 from .actors import army_efficiency, label_game
 from .test_gaz import FixedNoise
-from .tree import SearchConfig, SearchProfile, make_node, simulate, tree_search
+from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
 
 if TYPE_CHECKING:
     from ..gnn_model import Observation
@@ -137,6 +137,45 @@ class TreeTest(unittest.TestCase):
         np.testing.assert_array_equal(replay.root_visits, normal.root_visits)
         np.testing.assert_array_equal(replay.action_weights, normal.action_weights)
 
+    def test_batches_only_playable_first_wave_leaves_without_changing_search(self) -> None:
+        """Check ragged result routing, a terminal candidate, and both checkpoint modes."""
+        positions: dict[str, tuple[int | None, dict[int, str]]] = {
+            "root": (0, {15: "own", 20: "opponent", 30: "0.1"}),
+            "own": (0, {3: "0.6"}),
+            "opponent": (1, {4: "0.2", 5: "-0.2"}),
+            "0.6": (None, {}),
+            "0.2": (None, {}),
+            "-0.2": (None, {}),
+            "0.1": (None, {}),
+        }
+
+        def predict(obs: Observation) -> tuple[NDArray[np.float64], float]:
+            logits, _ = evaluate(obs)
+            return logits, 0.1 * len(logits)
+
+        calls: list[list[int]] = []
+
+        def evaluate_batch(observations: list[Observation]) -> list[LeafPrediction]:
+            predictions = [predict(obs) for obs in observations]
+            calls.append([len(logits) for logits, _ in predictions])
+            return list(predictions)
+
+        for root_only in (False, True):
+            with self.subTest(root_only=root_only):
+                calls.clear()
+                batched = Session(positions)
+                serial = Session(positions)
+                config = SearchConfig(12, 3, 4, 0, root_only_checkpointing=root_only)
+                single_config = SearchConfig(12, 3, 4, 0, root_only_checkpointing=root_only, root_batching=False)
+                want = tree_search(serial, predict, terminal_value, None, single_config, evaluate_batch=evaluate_batch)
+                got = tree_search(batched, predict, terminal_value, None, config, evaluate_batch=evaluate_batch)
+                self.assertEqual(calls, [[1, 2]])
+                self.assertEqual(batched.actions, serial.actions)
+                self.assertEqual(batched.position, "root")
+                self.assertEqual((got.action, got.depth_reached), (want.action, want.depth_reached))
+                np.testing.assert_array_equal(got.root_visits, want.root_visits)
+                np.testing.assert_array_equal(got.action_weights, want.action_weights)
+
     def test_halving_reallocates_budget_to_survivors_but_weights_all_legal_actions(self) -> None:
         """Stop sampling eliminated actions without removing them from the target."""
         battle = Session(
@@ -169,7 +208,7 @@ class TreeTest(unittest.TestCase):
         for next_player, expected in ((0, 0.75), (1, -0.75)):
             with self.subTest(next_player=next_player):
                 battle = Session({"root": (0, {12: "child"}), "child": (next_player, {7: "0"}), "0": (None, {})})
-                root = make_node(battle.decision, evaluate, battle.checkpoint())
+                root = make_node(battle.decision, evaluate(battle.decision.observation), battle.checkpoint())
 
                 def leaf(_obs: Observation) -> tuple[NDArray[np.float64], float]:
                     return np.zeros(1), 0.75
@@ -222,7 +261,7 @@ class TreeTest(unittest.TestCase):
     def test_terminal_score_is_backed_up_from_side_zero(self) -> None:
         """Convert the terminal score even when the last actor is side 1."""
         battle = Session({"root": (1, {12: "0.4"}), "0.4": (None, {})})
-        root = make_node(battle.decision, evaluate, battle.checkpoint())
+        root = make_node(battle.decision, evaluate(battle.decision.observation), battle.checkpoint())
         simulate(battle, root, root, 0, evaluate, terminal_value, SearchConfig())
         self.assertAlmostEqual(root.value_sums.item(0), -0.4)
 

@@ -16,7 +16,9 @@ from .search import GumbelRNG, softmax
 if TYPE_CHECKING:
     from ..gnn_model import Observation
 
-type Evaluate = Callable[[Observation], tuple[NDArray[np.float32] | NDArray[np.float64], SupportsFloat]]
+type LeafPrediction = tuple[NDArray[np.float32] | NDArray[np.float64], SupportsFloat]
+type Evaluate = Callable[[Observation], LeafPrediction]
+type EvaluateBatch = Callable[[list[Observation]], list[LeafPrediction]]
 
 
 class Decision(Protocol):
@@ -74,6 +76,7 @@ class SearchConfig:
     c_visit: float = 50.0
     c_scale: float = 0.1
     root_only_checkpointing: bool = False
+    root_batching: bool = True
 
 
 @dataclass
@@ -120,12 +123,14 @@ def player_value(side0_value: float, player: int) -> float:
     return side0_value if player == 0 else -side0_value
 
 
-def make_node[Checkpoint](decision: Decision, evaluate: Evaluate, checkpoint: Checkpoint | None) -> Node[Checkpoint]:
-    """Evaluate a playable decision and allocate its edge statistics."""
+def make_node[Checkpoint](
+    decision: Decision, prediction: LeafPrediction, checkpoint: Checkpoint | None
+) -> Node[Checkpoint]:
+    """Allocate edge statistics for an evaluated decision."""
     action_ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
     player = decision.player
     assert player is not None and player in (0, 1) and action_ids.size, (player, action_ids)
-    raw_logits, raw_value = evaluate(decision.observation)
+    raw_logits, raw_value = prediction
     logits = np.asarray(raw_logits, dtype=np.float64)
     value = float(raw_value)
     assert logits.shape == action_ids.shape and np.isfinite(logits).all(), (logits, action_ids)
@@ -241,6 +246,71 @@ def expansion_parent[DecisionT: Decision, Checkpoint](
     return decision
 
 
+def expand_leaf[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    current: Node[Checkpoint] | None,
+    path: list[tuple[Node[Checkpoint], int]],
+    terminal_value: Callable[[DecisionT, int], float | None],
+    config: SearchConfig,
+    profile: SearchProfile | None,
+) -> tuple[DecisionT, Checkpoint | None] | float:
+    """Simulate an unexplored edge and save a playable leaf before moving on."""
+    node, slot = path[-1]
+    decision = expansion_parent(session, current, path, config, profile)
+    decision = speculative_step(session, decision, node.action_ids.item(slot), profile)
+    score = terminal_value(decision, len(path))
+    if score is not None:
+        assert -1 <= score <= 1, score
+        return score
+    checkpoint = (
+        capture(session, profile) if not config.root_only_checkpointing and len(path) < config.max_depth else None
+    )
+    return decision, checkpoint
+
+
+def backup[Checkpoint](path: list[tuple[Node[Checkpoint], int]], leaf: Node[Checkpoint] | float) -> None:
+    """Record one visit and convert the value to each acting player's perspective."""
+    value, player = (leaf.value, leaf.player) if isinstance(leaf, Node) else (leaf, 0)
+    for node, slot in reversed(path):
+        if node.player != player:
+            value = -value
+        node.visits[slot] += 1
+        node.value_sums[slot] += value
+        player = node.player
+
+
+def expand_root_wave[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    root: Node[Checkpoint],
+    candidates: NDArray[np.intp],
+    evaluate_batch: EvaluateBatch,
+    terminal_value: Callable[[DecisionT, int], float | None],
+    config: SearchConfig,
+    profile: SearchProfile | None,
+) -> Node[Checkpoint] | None:
+    """Evaluate each independent root child once before successive halving compares them."""
+    pending: list[tuple[int, DecisionT, Checkpoint | None]] = []
+    current: Node[Checkpoint] | None = root
+    for index in cast(Iterable[np.intp], candidates):
+        slot = int(index)
+        leaf = expand_leaf(session, current, [(root, slot)], terminal_value, config, profile)
+        current = None
+        if isinstance(leaf, tuple):
+            decision, checkpoint = leaf
+            pending.append((slot, decision, checkpoint))
+        else:
+            root.children[slot] = leaf
+            backup([(root, slot)], leaf)
+    if pending:
+        predictions = evaluate_batch([decision.observation for _, decision, _ in pending])
+        for (slot, decision, checkpoint), prediction in zip(pending, predictions, strict=True):
+            child = make_node(decision, prediction, checkpoint)
+            root.children[slot] = child
+            backup([(root, slot)], child)
+    last = root.children[candidates.item(-1)]
+    return last if isinstance(last, Node) else None
+
+
 def simulate[DecisionT: Decision, Checkpoint](
     session: TreeSession[DecisionT, Checkpoint],
     current: Node[Checkpoint] | None,
@@ -257,34 +327,19 @@ def simulate[DecisionT: Decision, Checkpoint](
         path.append((node, slot))
         child = node.children.get(slot)
         if child is None:
-            decision = expansion_parent(session, current, path, config, profile)
-            decision = speculative_step(session, decision, node.action_ids.item(slot), profile)
-            score = terminal_value(decision, len(path))
-            if score is None:
-                checkpoint = (
-                    capture(session, profile)
-                    if not config.root_only_checkpointing and len(path) < config.max_depth
-                    else None
-                )
-                child = current = make_node(decision, evaluate, checkpoint)
+            leaf = expand_leaf(session, current, path, terminal_value, config, profile)
+            if isinstance(leaf, tuple):
+                decision, checkpoint = leaf
+                child = current = make_node(decision, evaluate(decision.observation), checkpoint)
             else:
-                assert -1 <= score <= 1, score
-                child, current = score, None
+                child, current = leaf, None
             node.children[slot] = child
         elif isinstance(child, Node) and len(path) < config.max_depth:
             node = child
             slot = interior_action(node, config)
             continue
-        value, player = (child.value, child.player) if isinstance(child, Node) else (child, 0)
-        break
-
-    for node, slot in reversed(path):
-        if node.player != player:
-            value = -value
-        node.visits[slot] += 1
-        node.value_sums[slot] += value
-        player = node.player
-    return len(path), current
+        backup(path, child)
+        return len(path), current
 
 
 def tree_search[DecisionT: Decision, Checkpoint](
@@ -294,12 +349,14 @@ def tree_search[DecisionT: Decision, Checkpoint](
     rng: GumbelRNG | None,
     config: SearchConfig,
     *,
+    evaluate_batch: EvaluateBatch | None = None,
     profile: SearchProfile | None = None,
 ) -> TreeResult:
     """
     Search and rewind without committing a move.
 
     `evaluate(obs)` returns legal logits and a value for the acting player.
+    `evaluate_batch` optionally evaluates the first wave of root children in input order.
     `terminal_value(decision, depth)` returns None while playable or a score
     for side 0. The caller must use the current decision ID to commit.
     """
@@ -329,7 +386,7 @@ def tree_search[DecisionT: Decision, Checkpoint](
         remaining -= 1
 
     try:
-        root = make_node(decision, evaluate, checkpoint)
+        root = make_node(decision, evaluate(decision.observation), checkpoint)
         current: Node[Checkpoint] | None = root
         candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
         # Compare surviving actions only after equal additional visits. If the
@@ -338,8 +395,15 @@ def tree_search[DecisionT: Decision, Checkpoint](
             rounds = (len(candidates) - 1).bit_length()
             visits_per_action = max(1, remaining // (rounds * len(candidates)))
             for _ in range(visits_per_action):
-                for slot in cast(Iterable[np.intp], candidates):
-                    run(slot)
+                if config.root_batching and evaluate_batch is not None and remaining == config.simulations:
+                    current = expand_root_wave(
+                        session, root, candidates, evaluate_batch, terminal_value, config, profile
+                    )
+                    remaining -= len(candidates)
+                    depth_reached = 1
+                else:
+                    for slot in cast(Iterable[np.intp], candidates):
+                        run(slot)
             scores = improved_logits(root, config) + noise
             order = np.argsort(-scores[candidates], kind="stable")
             candidates = candidates[order[: (len(candidates) + 1) // 2]]
