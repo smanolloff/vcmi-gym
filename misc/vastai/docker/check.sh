@@ -37,7 +37,7 @@ function http() {
 SECONDS_CHECK=$((N_ROLLOUTS * ROLLOUT_SECONDS))
 SECONDS_TIMEOUT=$((INIT_SECONDS + SECONDS_CHECK * 2))
 
-CHECKPOINT=pdpyqkrb-benchmark2
+CHECKPOINT=pdpyqkrb-1788243983
 RUN_ID=${CHECKPOINT%-*}
 
 function check() {
