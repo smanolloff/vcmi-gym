@@ -10,14 +10,14 @@ set -euxo pipefail
 #
 
 players=(
-    #data/v15/pdpyqkrb-202607230944-model-ppo.pt  # ATTACKER
-    data/v15/zvytfdpo-202607230657-model-ppo.pt  # DEFENDER
+    data/v15/pdpyqkrb-202607230944-model-ppo.pt  # ATTACKER
+    # data/v15/zvytfdpo-202607230657-model-ppo.pt  # DEFENDER
 )
 
 opponents=(
     BattleAI
 
-    mmai/models/attacker-nkjrmrsq-202509291846-stochastic.onnx  # ATTACKER
+    # mmai/models/attacker-nkjrmrsq-202509291846-stochastic.onnx  # ATTACKER
     #mmai/models/defender-tukbajrv-202509241418-stochastic.onnx  # DEFENDER
 )
 

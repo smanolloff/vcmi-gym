@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from .actors import label_game
+from .actors import army_efficiency, label_game
 from .test_gaz import FixedNoise
 from .tree import SearchConfig, make_node, simulate, tree_search
 
@@ -21,7 +21,7 @@ class _Decision(NamedTuple):
     player: int | None
     observation: Observation
     terminal: bool
-    winner: int | None
+    score: float | None
 
 
 class Session:
@@ -45,7 +45,7 @@ class Session:
             player=player,
             observation={"active_action_ids": np.array(list(edges), dtype=np.int64)},
             terminal=player is None,
-            winner=None if player is not None else int(position),
+            score=None if player is not None else float(position),
         )
         return self.decision
 
@@ -73,9 +73,9 @@ class Session:
         return self.publish(self.positions[self.position][1][action])
 
 
-def winner(decision: _Decision, _depth: int) -> int | None:
-    """Return the fixture outcome, if any."""
-    return decision.winner
+def terminal_value(decision: _Decision, _depth: int) -> float | None:
+    """Return the fixture's terminal score for side 0, if any."""
+    return decision.score
 
 
 def evaluate(obs: Observation) -> tuple[NDArray[np.float64], float]:
@@ -91,15 +91,15 @@ class TreeTest(unittest.TestCase):
         battle = Session(
             {
                 "root": (0, {51: "same", 33: "other"}),
-                "same": (0, {9: "0"}),
-                "other": (1, {9: "1"}),
-                "0": (None, {}),
-                "1": (None, {}),
+                "same": (0, {9: "0.6"}),
+                "other": (1, {9: "0.2"}),
+                "0.6": (None, {}),
+                "0.2": (None, {}),
             }
         )
         start_id = battle.decision.id
         config = SearchConfig(simulations=8, max_considered_actions=2, gumbel_scale=0)
-        found = tree_search(battle, evaluate, winner, None, config)
+        found = tree_search(battle, evaluate, terminal_value, None, config)
 
         self.assertEqual(found.action, 51)
         self.assertEqual(found.depth_reached, 2)
@@ -114,14 +114,14 @@ class TreeTest(unittest.TestCase):
         """Stop sampling eliminated actions without removing them from the target."""
         battle = Session(
             {
-                "root": (0, {53: "0", 101: "1", 3: "0", 9: "1", 41: "-1"}),
+                "root": (0, {53: "1", 101: "-1", 3: "1", 9: "-1", 41: "0"}),
                 "0": (None, {}),
                 "1": (None, {}),
                 "-1": (None, {}),
             }
         )
         config = SearchConfig(simulations=8, max_considered_actions=4, gumbel_scale=0)
-        found = tree_search(battle, evaluate, winner, None, config)
+        found = tree_search(battle, evaluate, terminal_value, None, config)
         self.assertEqual(found.action, 53)
         self.assertEqual(found.root_visits.tolist(), [3, 1, 3, 1, 0])
         self.assertGreater(found.action_weights.item(-1), 0)
@@ -132,7 +132,7 @@ class TreeTest(unittest.TestCase):
         battle = Session({"root": (0, {12: "-1", 51: "-1"}), "-1": (None, {})})
         rng = FixedNoise([0.0, 2.0])
         config = SearchConfig(simulations=1)
-        found = tree_search(battle, lambda obs: (np.array([1.0, 0.0]), 0.0), winner, rng, config)
+        found = tree_search(battle, lambda obs: (np.array([1.0, 0.0]), 0.0), terminal_value, rng, config)
         self.assertEqual(found.action, 51)
         self.assertEqual(found.root_visits.tolist(), [0, 1])
         self.assertGreater(found.action_weights.item(0), found.action_weights.item(1))
@@ -147,21 +147,21 @@ class TreeTest(unittest.TestCase):
                 def leaf(_obs: Observation) -> tuple[NDArray[np.float64], float]:
                     return np.zeros(1), 0.75
 
-                depth = simulate(battle, battle.decision, root, 0, leaf, winner, SearchConfig())
+                depth = simulate(battle, battle.decision, root, 0, leaf, terminal_value, SearchConfig())
                 self.assertEqual(depth, 1)
                 self.assertAlmostEqual(root.value_sums.item(0), expected)
 
     def test_depth_cap_and_fresh_ids(self) -> None:
         """Respect the depth bound even when replay publishes new decision IDs."""
         battle = Session({"root": (0, {12: "child", 15: "child"}), "child": (1, {7: "0"}), "0": (None, {})})
-        found = tree_search(battle, evaluate, winner, None, SearchConfig(6, 2, 1, 0))
+        found = tree_search(battle, evaluate, terminal_value, None, SearchConfig(6, 2, 1, 0))
         self.assertEqual(found.depth_reached, 1)
         self.assertNotIn(7, battle.actions)
 
     def test_only_action_has_one_hot_target_without_search(self) -> None:
         """Skip simulation for a forced move."""
         battle = Session({"root": (0, {12: "0"}), "0": (None, {})})
-        found = tree_search(battle, None, winner, None, SearchConfig())
+        found = tree_search(battle, None, terminal_value, None, SearchConfig())
         self.assertEqual(found.action, 12)
         self.assertEqual(found.action_weights.tolist(), [1.0])
         self.assertEqual(found.root_visits.tolist(), [0])
@@ -170,8 +170,18 @@ class TreeTest(unittest.TestCase):
     def test_game_targets_use_player_not_move_parity(self) -> None:
         """Label stored observations by the actual player, not the step index."""
         rows: list[tuple[Observation, int, NDArray[np.float64]]] = [({}, player, np.ones(1)) for player in (1, 1, 0, 1)]
-        self.assertEqual([s.value for s in label_game(rows, 1)], [1, 1, -1, 1])
-        self.assertEqual([s.value for s in label_game(rows, -1)], [0, 0, 0, 0])
+        score = army_efficiency((700, 300), (200, 0))
+        self.assertEqual(score, -0.2)
+        self.assertEqual([s.value for s in label_game(rows, score)], [0.2, 0.2, -0.2, 0.2])
+        self.assertEqual(army_efficiency((700, 300), (600, 0)), 0.2)
+        self.assertEqual(army_efficiency((300, 700), (0, 600)), -0.2)
+
+    def test_terminal_score_is_backed_up_from_side_zero(self) -> None:
+        """Convert the terminal score even when the last actor is side 1."""
+        battle = Session({"root": (1, {12: "0.4"}), "0.4": (None, {})})
+        root = make_node(battle.decision, evaluate)
+        simulate(battle, battle.decision, root, 0, evaluate, terminal_value, SearchConfig())
+        self.assertAlmostEqual(root.value_sums.item(0), -0.4)
 
 
 class ModelStateTest(unittest.TestCase):

@@ -24,12 +24,11 @@ import torch
 
 from vcmi_gym.envs.v15.vcmi_env import VcmiEnv
 from vcmi_gym.rl.v15.dual_vec_env import DualVecEnv, EnvMeta
+from vcmi_gym.rl.v15.gnn_model import GNNModel
 from vcmi_gym.rl.v15.ppo_gnn import (
+    PPOModel,
     ModelLoader,
     eval_model,
-)
-from vcmi_gym.rl.v15.ppo_gnn import (
-    PPOModel as player_Model,
 )
 
 OLD_TO_NEW_EDGE_MODULE_NAMES = {
@@ -48,6 +47,7 @@ def main(model, venv, num_vsteps, num_reports, player, opponent, dual_venv_kwarg
     assert num_vsteps % num_reports == 0
     report_vsteps = num_vsteps // num_reports
     winrates = []
+    efficiency_sum = 0.0
     resets = []
     times = []
 
@@ -60,6 +60,7 @@ def main(model, venv, num_vsteps, num_reports, player, opponent, dual_venv_kwarg
         resets.append(stats.num_episodes)
         if stats.num_episodes > 0:
             winrates.append(stats.ep_is_success_mean)
+            efficiency_sum += stats.ep_value_mean * stats.num_episodes / 1000.0
 
         print(
             "%d%%... vstep=%d step=%d episode=%d resets: %d steps/s: %-6.0f resets/s: %-6.2f winrate=(%.0f%%)"
@@ -87,6 +88,7 @@ def main(model, venv, num_vsteps, num_reports, player, opponent, dual_venv_kwarg
         "* Average vsteps/s: %.0f (%.0f steps/s)" % (num_vsteps / sum(times), venv.num_envs * num_vsteps / sum(times))
     )
     print("* Average winrate: %.2f%%" % (100 * sum(winrates) / len(winrates)))
+    print("* Mean terminal army efficiency: %+.2f%%" % (100 * efficiency_sum / sum(resets)))
 
     with open("arena.out", "a") as f:
         f.write(
@@ -142,6 +144,31 @@ def migrate_edge_key_typos(state_dict):
         migrated[new_key] = value
 
     return migrated
+
+
+def load_model(player_cfg, weights):
+    # NOTE: `make edge-typos` must be reverted (so VCMI reports correct keys)
+    # the `migrate` fn below will allow loading old weights into the fixed model
+    # => the arena can work with both old and new models
+    w = migrate_edge_key_typos(weights)
+    player_env_kwargs = v15_env_kwargs(player_cfg)
+    model = PPOModel(
+        node_types=VcmiEnv.node_types(),
+        edge_types=VcmiEnv.filtered_edge_types(player_env_kwargs["ignored_edges"]),
+        config=player_cfg["model"],
+        device=DEVICE,
+    )
+
+    if any(name.startswith("model.") for name in w):
+        # weights are from PPOModel
+        model.load_state_dict(w, strict=True)
+    else:
+        # weights are from GNNModel
+        model.model.load_state_dict(w, strict=True)
+
+    model.eval()
+    return model
+
 
 
 if __name__ == "__main__":
@@ -202,21 +229,8 @@ if __name__ == "__main__":
     player_env_kwargs = v15_env_kwargs(player_cfg)
     dual_venv_kwargs["env_kwargs"]["ignored_edges"] = player_env_kwargs["ignored_edges"]
 
-    # NOTE: `make edge-typos` must be reverted (so VCMI reports correct keys)
-    # the `migrate` fn below will allow loading old weights into the fixed model
-    # => the arena can work with both old and new models
-    pw = migrate_edge_key_typos(pw)
-
-    player_model = player_Model(
-        node_types=VcmiEnv.node_types(),
-        edge_types=VcmiEnv.filtered_edge_types(player_env_kwargs["ignored_edges"]),
-        config=player_cfg["model"],
-        device=DEVICE,
-    ).eval()
+    player_model = load_model(player_cfg, pw)
     is_player = True
-
-    player_model.load_state_dict(pw, strict=True)
-    player_model.eval()
 
     if args.player_role == "auto":
         if is_player:

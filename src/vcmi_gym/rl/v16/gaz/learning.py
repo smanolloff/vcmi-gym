@@ -1,8 +1,8 @@
-"""Learn from ragged Gumbel policy targets and zero-sum game outcomes."""
+"""Learn from ragged Gumbel policy targets and zero-sum terminal scores."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
@@ -36,6 +36,7 @@ def learn(
     *,
     updates: int,
     batch_size: int,
+    on_update: Callable[[int], None] | None = None,
 ) -> dict[str, float]:
     """Fit the shared GNN to replay samples and report the mean losses."""
     start = perf_counter()
@@ -44,21 +45,23 @@ def learn(
     batch_size = min(batch_size, len(samples))
     losses: list[torch.Tensor] = []
     model.train()
-    for _ in range(updates):
+    for step in range(1, updates + 1):
         indices = cast(Iterable[np.intp], rng.choice(len(samples), size=batch_size, replace=False))
         chosen = [samples[i] for i in indices]
         batch = graph_batch([s.observation for s in chosen], inference.device)
         weights = torch.as_tensor(np.concatenate([s.policy for s in chosen]), device=inference.device)
-        outcomes = torch.as_tensor([s.value for s in chosen], dtype=torch.float32, device=inference.device)
+        targets = torch.as_tensor([s.value for s in chosen], dtype=torch.float32, device=inference.device)
         optimizer.zero_grad(set_to_none=True)
         (logits, graph_index, _, graph_count), values = policy_value(model, batch)
         assert logits.shape == weights.shape, (logits.shape, weights.shape)
         loss_p = policy_loss(logits.float(), graph_index, weights, graph_count)
-        loss_v = functional.mse_loss(values, outcomes)
+        loss_v = functional.mse_loss(values, targets)
         torch.autograd.backward(torch.add(loss_p, loss_v))
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
         losses.append(torch.stack((loss_p.detach(), loss_v.detach())))
+        if on_update is not None:
+            on_update(step)
     model.eval()
     p, v = torch.stack(losses).mean(0).cpu().unbind()
     return {

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import deque
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import replace
 from math import isfinite
@@ -12,7 +14,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
-from .actors import Sample, collect_games
+from .actors import Sample, collect_games, game_workers
 from .inference import GNNInference, Prediction
 
 if TYPE_CHECKING:
@@ -44,6 +46,7 @@ class _TrainingArgs(Protocol):
     learning_rate: float
     inference_batch: int
     batch_wait_ms: float
+    progress_interval: float
     torch_threads: int
     eval_games: int
     env_index: int
@@ -75,7 +78,6 @@ class _Checkpoint(TypedDict):
 class _BatchOptions(TypedDict):
     max_batch: int
     batch_wait: float
-    max_moves: int
 
 
 def load_training_model(args: _TrainingArgs) -> tuple[GNNModel, dict[str, object]]:
@@ -113,6 +115,13 @@ def train(args: _TrainingArgs) -> None:
 
     from .learning import learn
 
+    interval = args.progress_interval
+
+    def report(message: str) -> None:
+        if interval:
+            print(message, file=sys.stderr, flush=True)
+
+    report(f"Loading model on {args.device}")
     torch.set_num_threads(args.torch_threads)
     torch.manual_seed(args.seed)  # pyright: ignore[reportUnknownMemberType]
     rng = np.random.default_rng(args.seed)
@@ -134,7 +143,6 @@ def train(args: _TrainingArgs) -> None:
     batch_kwargs: _BatchOptions = {
         "max_batch": args.inference_batch,
         "batch_wait": args.batch_wait_ms / 1000,
-        "max_moves": args.max_moves,
     }
 
     def arena_predict(kind: str, observations: list[Observation]) -> Prediction:
@@ -143,54 +151,115 @@ def train(args: _TrainingArgs) -> None:
             return baseline("policy", observations)
         return inference(kind, observations)
 
-    for iteration in range(start_iteration + 1, start_iteration + args.iterations + 1):
-        start = perf_counter()
-        actor_args = dict(env_kwargs, seed=args.seed + (iteration - 1) * args.workers)
-        collection = collect_games(
-            inference,
-            actor_args,
-            config,
-            mode="selfplay",
-            on_game=replay.extend,
-            games=args.games,
-            workers=args.workers,
-            **batch_kwargs,
-        )
-        collection["seconds"] = perf_counter() - start
-        update = learn(model, inference, optimizer, replay, rng, updates=args.updates, batch_size=args.train_batch)
-        state = model.state_dict()
-        atomic_save(state, args.output_dir / "latest.pt")
-        atomic_save(
-            {
-                "iteration": iteration,
-                "model": state,
-                "optimizer": optimizer.state_dict(),
-                "rng": rng.bit_generator.state,
-            },
-            args.output_dir / "trainer.pt",
-        )
-        metrics: dict[str, object] = {
-            "iteration": iteration,
-            "selfplay": collection,
-            "learner": update,
-            "replay_size": len(replay),
-        }
-        if baseline is not None:
-            eval_args = dict(env_kwargs, seed=args.seed + 1_000_000)
-            eval_config = replace(config, gumbel_scale=0.0)
-            metrics["arena"] = {
-                mode: collect_games(
+    def evaluate_arena(prefix: str) -> dict[str, object]:
+        eval_args = dict(env_kwargs, seed=args.seed + 1_000_000)
+        eval_config = replace(config, gumbel_scale=0.0)
+        results: dict[str, object] = {}
+        for mode in ("policy", "search"):
+            report(f"{prefix} arena {mode}: starting {args.eval_games} games")
+            phase_start = perf_counter()
+
+            def arena_progress(
+                workers: int, graphs: int, *, phase: str = f"{prefix} arena {mode}", started: float = phase_start
+            ) -> None:
+                report(
+                    f"{phase}: {graphs:,} graphs evaluated, {workers} active workers ({perf_counter() - started:.1f}s)"
+                )
+
+            with game_workers(
+                eval_args, games=args.eval_games, workers=min(args.workers, args.eval_games), max_moves=args.max_moves
+            ) as actors:
+                results[mode] = collect_games(
+                    actors,
                     arena_predict,
-                    eval_args,
                     eval_config,
                     mode=mode,
-                    games=args.eval_games,
-                    workers=min(args.workers, args.eval_games),
+                    on_progress=arena_progress if interval else None,
+                    progress_interval=interval,
                     **batch_kwargs,
                 )
-                for mode in ("policy", "search")
+        return results
+
+    actor_args = dict(env_kwargs, seed=args.seed + start_iteration * args.workers)
+    end_iteration = start_iteration + args.iterations
+    if args.resume:
+        report(f"Resuming after iteration {start_iteration} from {args.resume}")
+    report(f"Starting {args.workers} self-play workers")
+    start = perf_counter()
+    with game_workers(actor_args, games=args.games, workers=args.workers, max_moves=args.max_moves) as actors:
+
+        def run_iteration(iteration: int, start: float) -> None:
+            prefix = f"Iteration {iteration}/{end_iteration}"
+            completed_games = 0
+            report(f"{prefix} self-play: starting {args.games} games")
+
+            def record_game(samples: Iterable[Sample]) -> None:
+                nonlocal completed_games
+                replay.extend(samples)
+                completed_games += 1
+
+            def selfplay_progress(workers: int, graphs: int) -> None:
+                report(
+                    f"{prefix} self-play: {completed_games}/{args.games} games complete, {graphs:,} graphs evaluated, "
+                    f"{workers} active workers ({perf_counter() - start:.1f}s)"
+                )
+
+            collection = collect_games(
+                actors,
+                inference,
+                config,
+                on_game=record_game,
+                on_progress=selfplay_progress if interval else None,
+                progress_interval=interval,
+                **batch_kwargs,
+            )
+            collection["seconds"] = perf_counter() - start
+            report(f"{prefix} learner: starting {args.updates} updates with {len(replay):,} replay positions")
+            learner_start = perf_counter()
+            next_update_report = learner_start + interval
+
+            def learner_progress(updates: int) -> None:
+                nonlocal next_update_report
+                now = perf_counter()
+                if now >= next_update_report or updates == args.updates:
+                    report(f"{prefix} learner: {updates}/{args.updates} updates ({now - learner_start:.0f}s)")
+                    next_update_report = now + interval
+
+            update = learn(
+                model,
+                inference,
+                optimizer,
+                replay,
+                rng,
+                updates=args.updates,
+                batch_size=args.train_batch,
+                on_update=learner_progress if interval else None,
+            )
+            report(f"{prefix} saving checkpoints to {args.output_dir}")
+            state = model.state_dict()
+            atomic_save(state, args.output_dir / "latest.pt")
+            atomic_save(
+                {
+                    "iteration": iteration,
+                    "model": state,
+                    "optimizer": optimizer.state_dict(),
+                    "rng": rng.bit_generator.state,
+                },
+                args.output_dir / "trainer.pt",
+            )
+            metrics: dict[str, object] = {
+                "iteration": iteration,
+                "selfplay": collection,
+                "learner": update,
+                "replay_size": len(replay),
             }
-        print(json.dumps(metrics, sort_keys=True), flush=True)
+            if baseline is not None:
+                metrics["arena"] = evaluate_arena(prefix)
+            print(json.dumps(metrics, sort_keys=True), flush=True)
+
+        for iteration in range(start_iteration + 1, end_iteration + 1):
+            run_iteration(iteration, start)
+            start = perf_counter()
 
 
 def main() -> None:
@@ -219,6 +288,9 @@ def main() -> None:
     parser.add_argument("--inference-batch", type=int, default=64, help="maximum graphs per shared forward")
     parser.add_argument("--batch-wait-ms", type=float, default=1.0)
     parser.add_argument("--torch-threads", type=int, default=1)
+    parser.add_argument(
+        "--progress-interval", type=float, default=10.0, help="seconds between stderr updates; 0 disables them"
+    )
     parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode vs initial policy")
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
@@ -246,6 +318,8 @@ def main() -> None:
         or not args.learning_rate
     ):
         parser.error("require finite nonnegative batch wait and Gumbel scale, and positive learning rate")
+    if not isfinite(args.progress_interval) or args.progress_interval < 0:
+        parser.error("progress-interval must be finite and nonnegative")
     train(args)
 
 

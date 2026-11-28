@@ -97,10 +97,10 @@ class TreeResult:
     depth_reached: int
 
 
-def outcome_value(winner: int, player: int) -> float:
-    """`winner` is 0 or 1, or -1 for a draw."""
-    assert winner in (-1, 0, 1) and player in (0, 1), (winner, player)
-    return 0.0 if winner == -1 else (1.0 if winner == player else -1.0)
+def player_value(side0_value: float, player: int) -> float:
+    """Convert a zero-sum value from side 0 to the given player's perspective."""
+    assert player in (0, 1), player
+    return side0_value if player == 0 else -side0_value
 
 
 def make_node(decision: Decision, evaluate: Evaluate) -> Node:
@@ -154,7 +154,7 @@ def simulate[DecisionT: Decision, Checkpoint](
     node: Node,
     slot: int,
     evaluate: Evaluate,
-    outcome: Callable[[DecisionT, int], int | None],
+    terminal_value: Callable[[DecisionT, int], float | None],
     config: SearchConfig,
 ) -> int:
     """Explore one path and back up its value from each acting player's perspective."""
@@ -162,10 +162,10 @@ def simulate[DecisionT: Decision, Checkpoint](
     while True:
         path.append((node, slot))
         decision = session.step(decision.id, int(node.action_ids[slot]))
-        winner = outcome(decision, len(path))
-        if winner is not None:
-            player = node.player
-            value = outcome_value(winner, player)
+        score = terminal_value(decision, len(path))
+        if score is not None:
+            assert -1 <= score <= 1, score
+            value, player = score, 0
             break
 
         child = node.children.get(slot)
@@ -195,7 +195,7 @@ def simulate[DecisionT: Decision, Checkpoint](
 def tree_search[DecisionT: Decision, Checkpoint](
     session: TreeSession[DecisionT, Checkpoint],
     evaluate: Evaluate | None,
-    outcome: Callable[[DecisionT, int], int | None],
+    terminal_value: Callable[[DecisionT, int], float | None],
     rng: GumbelRNG | None,
     config: SearchConfig,
 ) -> TreeResult:
@@ -203,11 +203,11 @@ def tree_search[DecisionT: Decision, Checkpoint](
     Search and rewind without committing a move.
 
     `evaluate(obs)` returns legal logits and a value for the acting player.
-    `outcome(decision, depth)` returns None while playable, -1 for draw, or the
-    winner's side. The caller must use the current decision ID to commit.
+    `terminal_value(decision, depth)` returns None while playable or a score
+    for side 0. The caller must use the current decision ID to commit.
     """
     decision = session.decision
-    assert outcome(decision, 0) is None, "Cannot search a completed battle"
+    assert terminal_value(decision, 0) is None, "Cannot search a completed battle"
     ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
     assert ids.size, "Playable decision has no legal actions"
     assert min(config.simulations, config.max_considered_actions, config.max_depth) > 0, config
@@ -230,7 +230,7 @@ def tree_search[DecisionT: Decision, Checkpoint](
     def run(slot: int | np.intp) -> None:
         nonlocal depth_reached, remaining
         current = decision if remaining == config.simulations else session.restore(checkpoint)
-        depth = simulate(session, current, root, int(slot), evaluate, outcome, config)
+        depth = simulate(session, current, root, int(slot), evaluate, terminal_value, config)
         depth_reached = max(depth_reached, depth)
         remaining -= 1
 

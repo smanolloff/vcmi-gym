@@ -41,7 +41,7 @@ def graph_batch(observations: Sequence[Observation], device: str) -> HeteroData:
 
 
 def policy_value(model: GNNModel, batch: HeteroData) -> tuple[ActionRows, Tensor]:
-    """Compute legal-action logits and bound the value to the game outcome range."""
+    """Compute legal-action logits and bound the value to the terminal score range."""
     from ..gnn_model import add_action_active_local_ids
 
     add_action_active_local_ids(batch)
@@ -97,16 +97,21 @@ def serve_inference[Game](
     batch_wait: float,
     kinds: Sequence[str] = ("policy", "value"),
     on_game: Callable[[Iterable[Game]], None] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    progress_interval: float = 10.0,
 ) -> tuple[list[object], dict[str, InferenceStats]]:
     """Service ready workers, each with at most one outstanding request."""
     active = dict(workers)
     summaries: list[object] = []
     stats = {kind: InferenceStats() for kind in kinds}
+    assert on_progress is None or progress_interval > 0, progress_interval
+    next_report = perf_counter() + progress_interval
     while active:
         requests: dict[str, list[tuple[PipeEndpoint, list[Observation]]]] = {kind: [] for kind in kinds}
         sizes = dict.fromkeys(requests, 0)
         idle = set(active)
-        ready = wait(idle)
+        timeout = max(0.0, next_report - perf_counter()) if on_progress is not None else None
+        ready = wait(idle, timeout=timeout)
         deadline = perf_counter() + batch_wait
         while ready:
             for ready_item in ready:
@@ -150,4 +155,9 @@ def serve_inference[Game](
                 end = offset + len(items)
                 conn.send(results[offset:end])
                 offset = end
+        if on_progress is not None and active:
+            now = perf_counter()
+            if now >= next_report:
+                on_progress(len(active), sum(stat.graphs for stat in stats.values()))
+                next_report = now + progress_interval
     return summaries, stats

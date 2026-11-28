@@ -126,6 +126,31 @@ class SearchTest(unittest.TestCase):
 class BatchingTest(unittest.TestCase):
     """Check batching and reply routing across waiting connections."""
 
+    def test_reports_progress_while_waiting_for_an_idle_worker(self) -> None:
+        """Report activity even before any inference requests arrive."""
+        reports: list[tuple[int, int]] = []
+        parent, child = Pipe()
+        with parent, child:
+
+            def progress(workers: int, graphs: int) -> None:
+                reports.append((workers, graphs))
+                child.send(("done", "finished"))
+
+            def predict(kind: str, batch: list[Observation]) -> list[object]:
+                raise AssertionError((kind, batch))
+
+            summaries, _ = serve_inference(
+                {parent: current_process()},
+                predict,
+                max_batch=1,
+                batch_wait=0,
+                on_progress=progress,
+                progress_interval=0.01,
+            )
+
+        self.assertEqual(reports, [(1, 0)])
+        self.assertEqual(summaries, ["finished"])
+
     def test_batches_value_requests_across_workers_and_routes_results(self) -> None:
         """Combine requests and send each worker only its own ordered replies."""
 
