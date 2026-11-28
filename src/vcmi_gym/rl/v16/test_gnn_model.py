@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from .gaz.inference import GNNInference, InferenceProfile
+from .gaz.inference import GNNInference, InferenceProfile, graph_batch
 from .gnn_model import EdgeKey, FeatureSpec, GNNModel, Observation, add_action_active_local_ids, batch_observations
 
 
@@ -60,6 +60,14 @@ class GNNModelTest(unittest.TestCase):
             torch.testing.assert_close(local_ids, torch.tensor([2, 0, 1]))
             torch.testing.assert_close(model.forward_value(batch), values)
             torch.testing.assert_close(model.forward_action_logits(batch)[0], logits)
+            (prepared_logits, prepared_graphs, prepared_ids, prepared_count), prepared_values = (
+                model.forward_policy_value(graph_batch(observations, "cpu"))
+            )
+            self.assertEqual(prepared_count, graph_count)
+            torch.testing.assert_close(prepared_graphs, graph_indices)
+            torch.testing.assert_close(prepared_ids, local_ids)
+            torch.testing.assert_close(prepared_logits, logits)
+            torch.testing.assert_close(prepared_values, values)
 
             chosen, log_probs, _ = model.forward_policy(batch, deterministic=True)
             self.assertIn(int(chosen[0]), (0, 2))
@@ -71,6 +79,11 @@ class GNNModelTest(unittest.TestCase):
         predicted = cast(list[tuple[NDArray[np.float32], np.float32]], predict("policy_value", observations))
         np.testing.assert_allclose(np.concatenate([part for part, _ in predicted]), logits.numpy())
         np.testing.assert_allclose([score for _, score in predicted], values.flatten().tanh().numpy())
+        predict_unprofiled = GNNInference(model, "cpu")
+        by_graph = cast(list[NDArray[np.float32]], predict_unprofiled("policy", observations))
+        np.testing.assert_allclose(np.concatenate(by_graph), logits.numpy())
+        predicted_values = cast(NDArray[np.float32], predict_unprofiled("value", observations))
+        np.testing.assert_allclose(predicted_values, values.flatten().numpy())
         self.assertGreater(profile.collation_seconds, 0)
         self.assertGreater(profile.forward_host_seconds, 0)
         self.assertEqual(profile.cuda_forward_seconds, 0)

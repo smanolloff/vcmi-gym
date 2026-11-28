@@ -44,18 +44,18 @@ class InferenceProfile:
     cuda_forward_seconds: float = 0.0
 
 
-def graph_batch(observations: Sequence[Observation], device: str | None) -> HeteroData:
-    """Batch observations as PyG graphs on the model's device."""
-    from ..gnn_model import batch_observations
+def graph_batch(observations: Sequence[Observation], device: str | None, *, with_policy: bool = True) -> HeteroData:
+    """Collate graphs and any legal-action indices on CPU, then transfer together."""
+    from ..gnn_model import add_action_active_local_ids, batch_observations
 
-    return batch_observations(observations, device)
+    batch = batch_observations(observations, None)
+    if with_policy:
+        add_action_active_local_ids(batch)
+    return batch if device is None else batch.to(device)
 
 
 def policy_value(model: GNNModel, batch: HeteroData) -> tuple[ActionRows, Tensor]:
-    """Compute legal-action logits and bound the value to the terminal score range."""
-    from ..gnn_model import add_action_active_local_ids
-
-    add_action_active_local_ids(batch)
+    """Compute logits for the batch's precomputed legal actions and bound the value."""
     rows, values = model.forward_policy_value(batch)
     return rows, values.flatten().float().tanh()
 
@@ -72,15 +72,14 @@ class GNNInference:
         """Return predictions in observation order, preserving each graph's action count."""
         import torch
 
-        from ..gnn_model import add_action_active_local_ids
-
+        with_policy = kind != "value"
         profile = self.profile
         with torch.inference_mode():
             if profile is None:
-                batch = graph_batch(observations, self.device)
+                batch = graph_batch(observations, self.device, with_policy=with_policy)
             else:
                 started = perf_counter()
-                batch = graph_batch(observations, None)
+                batch = graph_batch(observations, None, with_policy=with_policy)
                 transferred = perf_counter()
                 batch = batch.to(self.device)
                 profile.collation_seconds += transferred - started
@@ -104,7 +103,6 @@ class GNNInference:
                 (logits, _, _, _), values = policy_value(self.model, batch)
             else:
                 assert kind == "policy", kind
-                add_action_active_local_ids(batch)
                 logits, _, _, _ = self.model.forward_action_logits(batch)
 
             if cuda_events is not None:
