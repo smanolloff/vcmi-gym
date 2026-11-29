@@ -36,6 +36,8 @@ python -m vcmi_gym.rl.v16.gaz.evaluate \
 
 Use `--mode greedy` or `--mode search` to run just one mode. To evaluate the original PPO greedily, use `--mode greedy` with its checkpoint and keep the same configuration, seed, game count, and worker count. Each mode plays half its games on each side, and workers start from matching seeds across modes; subsequent battles in a worker are not guaranteed to match after its play diverges. Compare `mean_efficiency` and `win_rate`. Search uses the training objective and turns off Gumbel noise.
 
+Add `--mirror-armies` to mirror the armies, or `--no-mirror-armies` to disable mirroring. Omitting both keeps the selected environment config's setting. Use the same setting for every checkpoint you compare; the JSON result reports the effective `mirror_armies` value.
+
 Against BattleAI, each search step includes the native opponent's replies, so depth counts your model's decisions. For the same two-sided tree as in training, pass `--baseline-weights data/v15/pdpspars-202610132318-model-ppo.pt`. The baseline plays greedily in the real game; search still models both sides with the candidate GNN, as in training. In this mode depth counts actions by either side.
 
 ## Verify native restore

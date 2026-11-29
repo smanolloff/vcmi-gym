@@ -42,6 +42,7 @@ class _Args(Protocol):
     seed: int
     env_index: int
     map: str | None
+    mirror_armies: bool | None
 
 
 def run_match(
@@ -101,6 +102,8 @@ def evaluate(args: _Args) -> None:
 
     torch.set_num_threads(args.torch_threads)
     model_config, env_kwargs = load_config(args.config, args.env_index, args.map)
+    if args.mirror_armies is not None:
+        env_kwargs["mirror_armies"] = args.mirror_armies
     ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
     candidate = GNNInference(load_model(model_config, ignored_edges, args.device, args.weights), args.device)
     baseline = (
@@ -147,6 +150,7 @@ def evaluate(args: _Args) -> None:
             weights=str(args.weights),
             opponent=str(args.baseline_weights) if baseline is not None else "BattleAI",
             seed=args.seed,
+            mirror_armies=env_kwargs.get("mirror_armies", False),
         )
         print(json.dumps(stats, sort_keys=True), flush=True)
 
@@ -175,6 +179,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
+    parser.add_argument(
+        "--mirror-armies",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override the config's mirror_armies",
+    )
     args = cast(_Args, cast(object, parser.parse_args()))
     counts = (
         args.workers,
