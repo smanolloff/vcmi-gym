@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, replace
+from itertools import count
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
@@ -49,7 +50,7 @@ class _TrainingArgs(Protocol):
     s3_region: str | None
     s3_interval: float
     device: str
-    iterations: int
+    iterations: int | None
     games: int
     workers: int
     simulations: int
@@ -197,7 +198,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         }
 
     actor_args = dict(env_kwargs, seed=args.seed + start_iteration * args.workers)
-    end_iteration = start_iteration + args.iterations
+    end_iteration = None if args.iterations is None else start_iteration + args.iterations
     if args.resume:
         report(f"Resuming after iteration {start_iteration} from {args.resume}")
     report(f"Starting {args.workers} self-play workers")
@@ -207,7 +208,9 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         def run_iteration(iteration: int, start: float) -> None:
             nonlocal last_eval, last_upload
             final = iteration == end_iteration
-            prefix = f"Iteration {iteration}/{end_iteration}"
+            prefix = f"Iteration {iteration}"
+            if end_iteration is not None:
+                prefix += f"/{end_iteration}"
             completed_games = 0
             report(f"{prefix} self-play: starting {args.games} games")
 
@@ -294,7 +297,10 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
             if tracker is not None:
                 tracker.log(flatten_metrics(metrics), step=iteration)
 
-        for iteration in range(start_iteration + 1, end_iteration + 1):
+        iterations = (
+            count(start_iteration + 1) if end_iteration is None else range(start_iteration + 1, end_iteration + 1)
+        )
+        for iteration in iterations:
             run_iteration(iteration, start)
             start = perf_counter()
 
@@ -323,7 +329,9 @@ def main() -> None:
     )
 
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--iterations", type=int, default=1, help="additional collect/learn iterations")
+    parser.add_argument(
+        "--iterations", type=int, help="additional collect/learn iterations (default: run until stopped)"
+    )
     parser.add_argument("--games", type=int, default=4, help="self-play battles to queue per iteration")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--simulations", type=int, default=16)
@@ -368,8 +376,9 @@ def main() -> None:
     parser.add_argument("--map", help="override the configured map")
     parser.add_argument("--seed", type=int, default=1)
     args = cast(_TrainingArgs, cast(object, parser.parse_args()))
+    if args.iterations is not None and args.iterations < 1:
+        parser.error("iterations must be positive when specified")
     positive = (
-        args.iterations,
         args.workers,
         args.simulations,
         args.root_actions,
