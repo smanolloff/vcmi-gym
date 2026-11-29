@@ -1,9 +1,12 @@
 from collections.abc import Mapping
-from typing import NamedTuple, Protocol
+from typing import NamedTuple, Protocol, cast
+
+import numpy as np
+from numpy.typing import NDArray
 
 from ._types import GraphObservation, NativeDecision
-from .pyconnector import PyConnector
-from .vcmi_env import VcmiEnv
+from .pyconnector import COMBAT_RESULTS, PyConnector
+from .vcmi_env import BattleCheckpoint, Global, VcmiEnv
 
 
 class ExternalController(Protocol):
@@ -117,3 +120,43 @@ class BattleSession:
     def close(self) -> None:
         """Close the session's environment and native connector."""
         self._env.close()
+
+
+class FixedOpponentSession:
+    """Expose a search decision after VCMI has played the native opponent's replies."""
+
+    def __init__(self, **env_kwargs: object) -> None:
+        self._env: VcmiEnv = VcmiEnv(**env_kwargs)  # pyright: ignore[reportArgumentType]
+        self._decision_id: int = 0
+        self.decision: BattleDecision = self._publish(self._env.obs)
+
+    def _publish(self, obs: GraphObservation) -> BattleDecision:
+        fields = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
+        terminal = fields.BATTLE_WINNER != COMBAT_RESULTS["NONE"]
+        side = self._env.side
+        self._decision_id += 1
+        self.decision = BattleDecision(self._decision_id, None if terminal else side, side, terminal, obs)
+        return self.decision
+
+    def step(self, decision_id: int, action: int) -> BattleDecision:
+        """Play one candidate decision and let the opponent respond natively."""
+        assert decision_id == self.decision.id, (decision_id, self.decision.id)
+        obs, _, _, _, _ = self._env.step(action)
+        return self._publish(obs)
+
+    def checkpoint(self) -> BattleCheckpoint:
+        """Save the battle and the native opponent controller."""
+        return self._env.checkpoint()
+
+    def restore(self, checkpoint: BattleCheckpoint) -> BattleDecision:
+        """Rewind and publish the saved candidate decision."""
+        return self._publish(self._env.restore(checkpoint))
+
+    def end_search(self, checkpoint: BattleCheckpoint) -> BattleDecision:
+        """Restore the root and return to real play."""
+        return self._publish(self._env.end_search(checkpoint))
+
+    def reset(self) -> BattleDecision:
+        """Start the next battle using the same native opponent."""
+        obs, _ = self._env.reset()
+        return self._publish(obs)

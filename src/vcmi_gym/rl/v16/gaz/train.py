@@ -20,9 +20,9 @@ from .inference import GNNInference, InferenceProfile, Prediction
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from ..gnn_model import GNNModel, Observation
+    from ..gnn_model import Observation
 
-from .model import load_model, load_model_state
+from .model import load_config, load_model, load_model_state
 from .tree import SearchConfig
 
 
@@ -57,20 +57,6 @@ class _TrainingArgs(Protocol):
     seed: int
 
 
-class _EnvConfig(TypedDict):
-    kwargs: dict[str, object]
-
-
-class _TrainConfig(TypedDict, total=False):
-    env: _EnvConfig
-    env_metas: list[_EnvConfig]
-
-
-class _Config(TypedDict):
-    model: dict[str, object]
-    train: _TrainConfig
-
-
 class _Checkpoint(TypedDict):
     model: dict[str, Tensor]
     optimizer: dict[str, object]
@@ -81,25 +67,6 @@ class _Checkpoint(TypedDict):
 class _BatchOptions(TypedDict):
     max_batch: int
     batch_wait: float
-
-
-def load_training_model(args: _TrainingArgs) -> tuple[GNNModel, dict[str, object]]:
-    """Load the GNN and battle settings for the selected training environment."""
-    config = cast(_Config, json.loads(Path(args.config).read_text()))
-    train = config["train"]
-    if "env_metas" in train:
-        env_kwargs = dict(train["env_metas"][args.env_index]["kwargs"])
-    else:
-        assert args.env_index == 0, "--env-index requires train.env_metas"
-        assert "env" in train, "Expected train.env or train.env_metas in the config"
-        env_kwargs = dict(train["env"]["kwargs"])
-    ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
-    model = load_model(config["model"], ignored_edges, args.device, args.weights)
-    env_kwargs.pop("opponent", None)
-    env_kwargs.update(vcmi_stats_mode="disabled", render_each_step=False)
-    if args.map:
-        env_kwargs["mapname"] = args.map
-    return model, env_kwargs
 
 
 def atomic_save(state: object, path: Path) -> None:
@@ -128,7 +95,9 @@ def train(args: _TrainingArgs) -> None:
     torch.set_num_threads(args.torch_threads)
     torch.manual_seed(args.seed)  # pyright: ignore[reportUnknownMemberType]
     rng = np.random.default_rng(args.seed)
-    model, env_kwargs = load_training_model(args)
+    model_config, env_kwargs = load_config(args.config, args.env_index, args.map)
+    ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
+    model = load_model(model_config, ignored_edges, args.device, args.weights)
     inference = GNNInference(model, args.device)
     baseline = GNNInference(deepcopy(model), args.device) if args.eval_games else None
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)

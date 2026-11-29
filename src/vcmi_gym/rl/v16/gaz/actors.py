@@ -18,9 +18,16 @@ from .inference import PipeEndpoint, Predict, serve_inference
 from .tree import LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from vcmi_gym.envs.v16.battle_session import BattleDecision
 
     from ..gnn_model import Observation
+    from .tree import TreeSession
+
+    class _GameSession[Checkpoint](TreeSession[BattleDecision, Checkpoint], Protocol):
+        def reset(self) -> BattleDecision: ...
+
 
 type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64]]
 type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float]]
@@ -64,14 +71,33 @@ def label_game(trajectory: Iterable[_Position], side0_value: float) -> list[Samp
 
 def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int) -> None:
     """Run successive batches in one VCMI instance, using parent-side inference."""
-    from vcmi_gym.envs.v16.battle_session import BattleSession
-    from vcmi_gym.envs.v16.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
-    from vcmi_gym.envs.v16.vcmi_env import Global, Player
+    from vcmi_gym.envs.v16.battle_session import BattleSession, FixedOpponentSession
 
     seed = env_kwargs["seed"]
     assert isinstance(seed, int), seed
     rng = np.random.default_rng(seed)
-    session = BattleSession(controllers=None, **env_kwargs)
+    if "opponent" in env_kwargs:
+        fixed = FixedOpponentSession(**env_kwargs)
+        run_batches(conn, fixed, rng, max_moves, native_opponent=True)
+    else:
+        session = BattleSession(controllers=None, **env_kwargs)
+        run_batches(conn, session, rng, max_moves, native_opponent=False)
+    # A worker owns native process-global VCMI state and threads.
+    os._exit(0)
+
+
+def run_batches[Checkpoint](
+    conn: PipeEndpoint,
+    session: _GameSession[Checkpoint],
+    rng: np.random.Generator,
+    max_moves: int,
+    *,
+    native_opponent: bool,
+) -> None:
+    """Serve successive game batches with one checkpointable session."""
+    from vcmi_gym.envs.v16.pyconnector import COMBAT_RESULTS, MAX_ROUNDS
+    from vcmi_gym.envs.v16.vcmi_env import Global, Player
+
     first_game = True
 
     def request(kind: str, observations: list[Observation]) -> list[object]:
@@ -127,7 +153,11 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
                 decision = session.decision if first_game else session.reset()
                 first_game = False
                 start_values = army_values(decision)
-                candidate_side = None if mode == "selfplay" else game_index % 2
+                if mode == "selfplay":
+                    assert not native_opponent
+                    candidate_side = None
+                else:
+                    candidate_side = decision.perspective if native_opponent else game_index % 2
                 trajectory: list[_Position] = []
                 ply = 0
                 while True:
@@ -189,8 +219,6 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
                 }
             )
             conn.send(("done", (asdict(stats), timings)))
-    # A worker owns native process-global VCMI state and threads.
-    os._exit(0)
 
 
 @contextmanager

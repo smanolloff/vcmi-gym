@@ -2,14 +2,46 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 if TYPE_CHECKING:
     from torch import Tensor, nn
 
     from ..gnn_model import GNNModel
+
+
+class _EnvConfig(TypedDict):
+    kwargs: dict[str, object]
+
+
+class _TrainConfig(TypedDict, total=False):
+    env: _EnvConfig
+    env_metas: list[_EnvConfig]
+
+
+class _Config(TypedDict):
+    model: dict[str, object]
+    train: _TrainConfig
+
+
+def load_config(path: Path, env_index: int, mapname: str | None) -> tuple[dict[str, object], dict[str, object]]:
+    """Load model settings and the selected battle configuration."""
+    config = cast(_Config, json.loads(path.read_text()))
+    train = config["train"]
+    if "env_metas" in train:
+        env_kwargs = dict(train["env_metas"][env_index]["kwargs"])
+    else:
+        assert env_index == 0, "--env-index requires train.env_metas"
+        assert "env" in train, "Expected train.env or train.env_metas in the config"
+        env_kwargs = dict(train["env"]["kwargs"])
+    env_kwargs.pop("opponent", None)
+    env_kwargs.update(vcmi_stats_mode="disabled", render_each_step=False)
+    if mapname:
+        env_kwargs["mapname"] = mapname
+    return config["model"], env_kwargs
 
 
 def load_model(

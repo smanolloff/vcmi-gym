@@ -22,6 +22,22 @@ Use `--device cuda` on a CUDA machine. Omit `--weights` to initialize randomly. 
 - **Checkpoints:** `latest.pt` is a bare GNN state dict. `trainer.pt` also contains the optimizer, learner RNG, and completed iteration. Pass `--resume data/v16/gaz/trainer.pt` to continue; replay is refilled rather than loaded. Worker RNG state is not saved, so resuming does not reproduce the battle or search RNG streams of an uninterrupted run. If using the arena after resume, pass the same initial `--weights` to keep the original opponent.
 - **Evaluation:** `--eval-games` optionally plays a side-balanced set per mode against the frozen initial policy: greedy new policy vs. initial policy, and new search vs. initial policy. Arena search disables Gumbel noise. Metrics report completed games, cutoffs, inference, and `mean_efficiency`. Self-play uses side 0's perspective (`wins` and `losses` mean side 0 and side 1 wins); both arena modes use the candidate's perspective. The separate `vcmi_gym.tools.arena` CLI also prints mean terminal army efficiency alongside win rate against opponents such as BattleAI.
 
+## Evaluate a frozen checkpoint
+
+Run greedy and full-tree search against BattleAI without self-play, optimizer updates, or checkpoint writes:
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.evaluate \
+  --config data/v15/pdpspars-202610132318-config.json \
+  --weights data/v16/gaz/latest.pt --device cuda \
+  --mode compare --games 48 --workers 24 --seed 42 \
+  --simulations 128 --root-actions 8 --depth 8
+```
+
+Use `--mode greedy` or `--mode search` to run just one mode. To evaluate the original PPO greedily, use `--mode greedy` with its checkpoint and keep the same configuration, seed, game count, and worker count. Each mode plays half its games on each side, and workers start from matching seeds across modes; subsequent battles in a worker are not guaranteed to match after its play diverges. Compare `mean_efficiency` and `win_rate`. Search uses the training objective and turns off Gumbel noise.
+
+Against BattleAI, each search step includes the native opponent's replies, so depth counts your model's decisions. For the same two-sided tree as in training, pass `--baseline-weights data/v15/pdpspars-202610132318-model-ppo.pt`. The baseline plays greedily in the real game; search still models both sides with the candidate GNN, as in training. In this mode depth counts actions by either side.
+
 ## Verify native restore
 
 After rebuilding the VCMI `mlclient` target, run `python -m vcmi_gym.tools.checkpoint_smoke_v16 --self-play`. This checks two-sided root and nested restores, deterministic action sequences, and terminal outcomes on native terrain. It does not load a model.

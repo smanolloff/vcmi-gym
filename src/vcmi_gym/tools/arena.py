@@ -174,6 +174,7 @@ def load_model(player_cfg, weights):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", metavar="MODEL", default="rng", help="rng | <MODEL>")
+    parser.add_argument("--player-cfg", metavar="MODEL", help="path to ppo-gnn json config")
     parser.add_argument("--player-role", metavar="ROLE", default="auto", help="auto | attacker | defender")
     parser.add_argument(
         "--map", metavar="MAPNAME", default="maps/gym/ml-eval.vmap", help="run id to use (incompatible with -f)"
@@ -201,7 +202,10 @@ if __name__ == "__main__":
     assert os.path.isfile(f"maps/{mapname}"), args.map
 
     assert os.path.isfile(args.player), args.player
-    player_cfgfile = "-".join(args.player.split("-", 2)[:2] + ["config.json"])
+    if args.player_cfg:
+        player_cfgfile = args.player_cfg
+    else:
+        player_cfgfile = "-".join(args.player.split("-", 2)[:2] + ["config.json"])
     print(f"-- cfgfile: {player_cfgfile}")
     assert os.path.isfile(player_cfgfile), player_cfgfile
 
