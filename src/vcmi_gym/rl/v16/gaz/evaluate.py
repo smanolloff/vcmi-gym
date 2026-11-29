@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from time import perf_counter
@@ -45,8 +46,21 @@ class _Args(Protocol):
     mirror_armies: bool | None
 
 
+@dataclass(frozen=True)
+class MatchOptions:
+    """Battle count, worker budget, and fixed seed for arena evaluation."""
+
+    games: int
+    workers: int
+    max_moves: int
+    inference_batch: int
+    batch_wait_ms: float
+    progress_interval: float
+    seed: int
+
+
 def run_match(
-    args: _Args,
+    options: MatchOptions,
     env_kwargs: dict[str, object],
     predict: Predict,
     config: SearchConfig,
@@ -54,9 +68,10 @@ def run_match(
     *,
     games: int,
     role: str | None = None,
+    prefix: str = "",
 ) -> dict[str, object]:
     """Start a fresh fixed-assignment worker pool for one mode and role."""
-    label = f"{mode} ({role})" if role else mode
+    label = f"{prefix}{mode} ({role})" if role else f"{prefix}{mode}"
     started = perf_counter()
     completed = 0
 
@@ -73,26 +88,66 @@ def run_match(
             flush=True,
         )
 
-    if args.progress_interval:
+    if options.progress_interval:
         print(f"{label}: starting {games} games", file=sys.stderr, flush=True)
-    battle_kwargs = dict(env_kwargs, seed=args.seed)
+    battle_kwargs = dict(env_kwargs, seed=options.seed)
     if role:
         battle_kwargs.update(role=role, opponent="BattleAI", opponent_model=None)
-    with game_workers(battle_kwargs, workers=min(args.workers, games), max_moves=args.max_moves) as actors:
+    with game_workers(battle_kwargs, workers=min(options.workers, games), max_moves=options.max_moves) as actors:
         stats = collect_games(
             actors,
             predict,
             config,
             games=games,
             mode="policy" if mode == "greedy" else "search",
-            max_batch=args.inference_batch,
-            batch_wait=args.batch_wait_ms / 1000,
+            max_batch=options.inference_batch,
+            batch_wait=options.batch_wait_ms / 1000,
             on_game=on_game,
-            on_progress=progress if args.progress_interval else None,
-            progress_interval=args.progress_interval,
+            on_progress=progress if options.progress_interval else None,
+            progress_interval=options.progress_interval,
         )
     stats["seconds"] = perf_counter() - started
     stats["win_rate"] = cast(int, stats["wins"]) / games
+    return stats
+
+
+def run_arena(
+    options: MatchOptions,
+    env_kwargs: dict[str, object],
+    candidate: GNNInference,
+    baseline: GNNInference | None,
+    search: SearchConfig,
+    mode: str,
+    *,
+    prefix: str = "",
+) -> dict[str, object]:
+    """Evaluate on both sides against BattleAI or a frozen greedy neural opponent."""
+    assert options.games >= 2 and options.games % 2 == 0, options.games
+
+    def predict(kind: str, observations: list[Observation]) -> Prediction:
+        if kind == "baseline":
+            assert baseline is not None
+            return baseline("policy", observations)
+        return candidate(kind, observations)
+
+    if baseline is not None:
+        return run_match(options, env_kwargs, predict, search, mode, games=options.games, prefix=prefix)
+
+    by_side = {
+        role: run_match(options, env_kwargs, predict, search, mode, games=options.games // 2, role=role, prefix=prefix)
+        for role in ("attacker", "defender")
+    }
+    stats = dict[str, object](
+        (key, sum(cast(int, side[key]) for side in by_side.values()))
+        for key in ("games", "wins", "losses", "draws", "cutoffs", "moves", "simulations")
+    )
+    stats.update(
+        win_rate=cast(int, stats["wins"]) / options.games,
+        mean_efficiency=sum(cast(float, side["mean_efficiency"]) for side in by_side.values()) / 2,
+        max_depth=max(cast(int, side["max_depth"]) for side in by_side.values()),
+        seconds=sum(cast(float, side["seconds"]) for side in by_side.values()),
+        by_side=by_side,
+    )
     return stats
 
 
@@ -112,12 +167,15 @@ def evaluate(args: _Args) -> None:
         else None
     )
 
-    def predict(kind: str, observations: list[Observation]) -> Prediction:
-        if kind == "baseline":
-            assert baseline is not None
-            return baseline("policy", observations)
-        return candidate(kind, observations)
-
+    options = MatchOptions(
+        args.games,
+        args.workers,
+        args.max_moves,
+        args.inference_batch,
+        args.batch_wait_ms,
+        args.progress_interval,
+        args.seed,
+    )
     search = SearchConfig(
         args.simulations,
         args.root_actions,
@@ -127,24 +185,7 @@ def evaluate(args: _Args) -> None:
     )
     modes = ("greedy", "search") if args.mode == "compare" else (args.mode,)
     for mode in modes:
-        if baseline is not None:
-            stats = run_match(args, env_kwargs, predict, search, mode, games=args.games)
-        else:
-            by_side = {
-                role: run_match(args, env_kwargs, predict, search, mode, games=args.games // 2, role=role)
-                for role in ("attacker", "defender")
-            }
-            stats = dict[str, object](
-                (key, sum(cast(int, side[key]) for side in by_side.values()))
-                for key in ("games", "wins", "losses", "draws", "cutoffs", "moves", "simulations")
-            )
-            stats.update(
-                win_rate=cast(int, stats["wins"]) / args.games,
-                mean_efficiency=sum(cast(float, side["mean_efficiency"]) for side in by_side.values()) / 2,
-                max_depth=max(cast(int, side["max_depth"]) for side in by_side.values()),
-                seconds=sum(cast(float, side["seconds"]) for side in by_side.values()),
-                by_side=by_side,
-            )
+        stats = run_arena(options, env_kwargs, candidate, baseline, search, mode)
         stats.update(
             mode=mode,
             weights=str(args.weights),

@@ -7,7 +7,7 @@ import json
 import sys
 from collections import deque
 from collections.abc import Iterable
-from copy import deepcopy
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from math import isfinite
 from pathlib import Path
@@ -15,14 +15,22 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from .actors import Sample, collect_games, game_workers
-from .inference import GNNInference, InferenceProfile, Prediction
+from .evaluate import MatchOptions, run_arena
+from .inference import GNNInference, InferenceProfile
 
 if TYPE_CHECKING:
     from torch import Tensor
 
-    from ..gnn_model import Observation
-
 from .model import load_config, load_model, load_model_state
+from .run_io import (
+    S3Destination,
+    flatten_metrics,
+    interval_due,
+    open_s3,
+    open_wandb,
+    parse_s3_destination,
+    upload_checkpoint,
+)
 from .tree import SearchConfig
 
 
@@ -31,6 +39,15 @@ class _TrainingArgs(Protocol):
     weights: Path | None
     resume: Path | None
     output_dir: Path
+    dry_run: bool
+    wandb: bool
+    wandb_project: str
+    wandb_group: str
+    wandb_name: str | None
+    wandb_run_id: str | None
+    s3_uri: S3Destination | None
+    s3_region: str | None
+    s3_interval: float
     device: str
     iterations: int
     games: int
@@ -52,6 +69,9 @@ class _TrainingArgs(Protocol):
     profile: bool
     torch_threads: int
     eval_games: int
+    eval_mode: str
+    eval_baseline_weights: Path | None
+    eval_interval: float
     env_index: int
     map: str | None
     seed: int
@@ -79,6 +99,12 @@ def atomic_save(state: object, path: Path) -> None:
 
 
 def train(args: _TrainingArgs) -> None:
+    """Train with optional run-level integrations that close on exit."""
+    with ExitStack() as services:
+        run_training(args, services)
+
+
+def run_training(args: _TrainingArgs, services: ExitStack) -> None:
     """Alternate self-play and learner updates, saving after each iteration."""
     import numpy as np
     import torch
@@ -91,6 +117,8 @@ def train(args: _TrainingArgs) -> None:
         if interval:
             print(message, file=sys.stderr, flush=True)
 
+    if args.dry_run:
+        print("Dry run: training in memory; checkpoint writes, S3, and W&B are disabled", file=sys.stderr, flush=True)
     report(f"Loading model on {args.device}")
     torch.set_num_threads(args.torch_threads)
     torch.manual_seed(args.seed)  # pyright: ignore[reportUnknownMemberType]
@@ -99,7 +127,11 @@ def train(args: _TrainingArgs) -> None:
     ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
     model = load_model(model_config, ignored_edges, args.device, args.weights)
     inference = GNNInference(model, args.device)
-    baseline = GNNInference(deepcopy(model), args.device) if args.eval_games else None
+    baseline = (
+        GNNInference(load_model(model_config, ignored_edges, args.device, args.eval_baseline_weights), args.device)
+        if args.eval_games and args.eval_baseline_weights is not None
+        else None
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     replay: deque[Sample] = deque(maxlen=args.replay_size)
     start_iteration = 0
@@ -118,47 +150,51 @@ def train(args: _TrainingArgs) -> None:
         root_only_checkpointing=args.root_only_checkpointing,
         root_batching=args.root_batching,
     )
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    tracker = None
+    destination = args.s3_uri
+    s3 = None
+    last_upload: float | None = None
+    last_eval: float | None = None
+    if not args.dry_run:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        if args.wandb:
+            cli_config = {
+                key: str(value) if isinstance(value, (Path, S3Destination)) else value
+                for key, value in cast(dict[str, object], vars(args)).items()
+            }
+            tracker = services.enter_context(
+                open_wandb(
+                    project=args.wandb_project,
+                    group=args.wandb_group,
+                    name=args.wandb_name or args.output_dir.resolve().name,
+                    run_id=args.wandb_run_id,
+                    config={"training": cli_config, "model": model_config, "environment": env_kwargs},
+                )
+            )
+        if destination is not None:
+            s3 = services.enter_context(open_s3(args.s3_region))
     batch_kwargs: _BatchOptions = {
         "max_batch": args.inference_batch,
         "batch_wait": args.batch_wait_ms / 1000,
     }
 
-    def arena_predict(kind: str, observations: list[Observation]) -> Prediction:
-        if kind == "baseline":
-            assert baseline is not None
-            return baseline("policy", observations)
-        return inference(kind, observations)
+    arena_options = MatchOptions(
+        games=args.eval_games,
+        workers=args.workers,
+        max_moves=args.max_moves,
+        inference_batch=args.inference_batch,
+        batch_wait_ms=args.batch_wait_ms,
+        progress_interval=interval,
+        seed=args.seed + 1_000_000,
+    )
+    eval_config = replace(config, gumbel_scale=0.0)
 
     def evaluate_arena(prefix: str) -> dict[str, object]:
-        eval_args = dict(env_kwargs, seed=args.seed + 1_000_000)
-        eval_config = replace(config, gumbel_scale=0.0)
-        results: dict[str, object] = {}
-        for mode in ("policy", "search"):
-            report(f"{prefix} arena {mode}: starting {args.eval_games} games")
-            phase_start = perf_counter()
-
-            def arena_progress(
-                workers: int, graphs: int, *, phase: str = f"{prefix} arena {mode}", started: float = phase_start
-            ) -> None:
-                report(
-                    f"{phase}: {graphs:,} graphs evaluated, {workers} active workers ({perf_counter() - started:.1f}s)"
-                )
-
-            with game_workers(
-                eval_args, workers=min(args.workers, args.eval_games), max_moves=args.max_moves
-            ) as actors:
-                results[mode] = collect_games(
-                    actors,
-                    arena_predict,
-                    eval_config,
-                    games=args.eval_games,
-                    mode=mode,
-                    on_progress=arena_progress if interval else None,
-                    progress_interval=interval,
-                    **batch_kwargs,
-                )
-        return results
+        return {
+            key: run_arena(arena_options, env_kwargs, inference, baseline, eval_config, mode, prefix=f"{prefix} arena ")
+            for key, mode in (("policy", "greedy"), ("search", "search"))
+            if args.eval_mode in ("compare", mode)
+        }
 
     actor_args = dict(env_kwargs, seed=args.seed + start_iteration * args.workers)
     end_iteration = start_iteration + args.iterations
@@ -169,6 +205,8 @@ def train(args: _TrainingArgs) -> None:
     with game_workers(actor_args, workers=args.workers, max_moves=args.max_moves) as actors:
 
         def run_iteration(iteration: int, start: float) -> None:
+            nonlocal last_eval, last_upload
+            final = iteration == end_iteration
             prefix = f"Iteration {iteration}/{end_iteration}"
             completed_games = 0
             report(f"{prefix} self-play: starting {args.games} games")
@@ -221,27 +259,40 @@ def train(args: _TrainingArgs) -> None:
                 batch_size=args.train_batch,
                 on_update=learner_progress if interval else None,
             )
-            report(f"{prefix} saving checkpoints to {args.output_dir}")
-            state = model.state_dict()
-            atomic_save(state, args.output_dir / "latest.pt")
-            atomic_save(
-                {
-                    "iteration": iteration,
-                    "model": state,
-                    "optimizer": optimizer.state_dict(),
-                    "rng": rng.bit_generator.state,
-                },
-                args.output_dir / "trainer.pt",
-            )
+            if not args.dry_run:
+                report(f"{prefix} saving checkpoints to {args.output_dir}")
+                state = model.state_dict()
+                atomic_save(state, args.output_dir / "latest.pt")
+                atomic_save(
+                    {
+                        "iteration": iteration,
+                        "model": state,
+                        "optimizer": optimizer.state_dict(),
+                        "rng": rng.bit_generator.state,
+                    },
+                    args.output_dir / "trainer.pt",
+                )
+                if (
+                    s3 is not None
+                    and destination is not None
+                    and interval_due(last_upload, perf_counter(), args.s3_interval, final=final)
+                ):
+                    report(f"{prefix} uploading checkpoints to s3://{destination.bucket}/{destination.prefix}")
+                    upload_checkpoint(s3, destination, iteration, args.output_dir, args.config)
+                    last_upload = perf_counter()
             metrics: dict[str, object] = {
                 "iteration": iteration,
                 "selfplay": collection,
                 "learner": update,
                 "replay_size": len(replay),
             }
-            if baseline is not None:
+            if args.eval_games and interval_due(last_eval, perf_counter(), args.eval_interval, final=final):
+                metrics["arena_opponent"] = str(args.eval_baseline_weights) if baseline is not None else "BattleAI"
                 metrics["arena"] = evaluate_arena(prefix)
+                last_eval = perf_counter()
             print(json.dumps(metrics, sort_keys=True), flush=True)
+            if tracker is not None:
+                tracker.log(flatten_metrics(metrics), step=iteration)
 
         for iteration in range(start_iteration + 1, end_iteration + 1):
             run_iteration(iteration, start)
@@ -257,6 +308,19 @@ def main() -> None:
         "--resume", type=Path, help="trainer.pt with model, optimizer, and iteration (replay starts empty)"
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true", help="run training without checkpoint writes, W&B, or S3")
+    parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=False, help="log iterations to W&B")
+    parser.add_argument("--wandb-project", default="vcmi-gym")
+    parser.add_argument("--wandb-group", default="v16-gaz")
+    parser.add_argument("--wandb-name", help="W&B run name; defaults to the output directory name")
+    parser.add_argument("--wandb-run-id", help="W&B run ID; reuse it to log resumed training to the same run")
+    parser.add_argument(
+        "--s3-uri", type=parse_s3_destination, metavar="s3://BUCKET/PREFIX", help="archive checkpoints to S3"
+    )
+    parser.add_argument("--s3-region", help="AWS region; defaults to the SDK configuration")
+    parser.add_argument(
+        "--s3-interval", type=float, default=3600.0, help="seconds between S3 archives; 0 for every iteration"
+    )
 
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--iterations", type=int, default=1, help="additional collect/learn iterations")
@@ -287,7 +351,19 @@ def main() -> None:
         "--progress-interval", type=float, default=10.0, help="seconds between stderr updates; 0 disables them"
     )
     parser.add_argument("--profile", action="store_true", help="include self-play timing breakdowns in iteration JSON")
-    parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode vs initial policy")
+    parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode against BattleAI")
+    parser.add_argument(
+        "--eval-mode",
+        choices=("greedy", "search", "compare"),
+        default="compare",
+        help="arena mode; compare runs both greedy and search",
+    )
+    parser.add_argument(
+        "--eval-baseline-weights", type=Path, help="use a frozen greedy checkpoint as the arena opponent instead"
+    )
+    parser.add_argument(
+        "--eval-interval", type=float, default=0.0, help="seconds between arena evaluations; 0 for every iteration"
+    )
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
     parser.add_argument("--seed", type=int, default=1)
@@ -314,8 +390,8 @@ def main() -> None:
         or not args.learning_rate
     ):
         parser.error("require finite nonnegative batch wait and Gumbel scale, and positive learning rate")
-    if not isfinite(args.progress_interval) or args.progress_interval < 0:
-        parser.error("progress-interval must be finite and nonnegative")
+    if not all(isfinite(v) and v >= 0 for v in (args.progress_interval, args.s3_interval, args.eval_interval)):
+        parser.error("progress-interval, s3-interval, and eval-interval must be finite and nonnegative")
     train(args)
 
 
