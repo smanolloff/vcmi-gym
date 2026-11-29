@@ -41,6 +41,11 @@ def open_wandb(*, project: str, group: str, name: str, run_id: str | None, confi
     with wandb.init(
         project=project, group=group, name=name, id=run_id, resume="allow" if run_id else None, config=config
     ) as run:
+        instance_id = os.getenv("VASTAI_INSTANCE_ID")
+        if instance_id is not None:
+            from vastai.sdk import VastAI  # pyright: ignore[reportMissingTypeStubs]
+
+            VastAI().label_instance(id=int(instance_id), label=run.id)  # pyright: ignore[reportUnknownMemberType]
         yield run
 
 

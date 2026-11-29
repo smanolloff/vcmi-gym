@@ -172,12 +172,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                     config={"training": cli_config, "model": model_config, "environment": env_kwargs},
                 )
             )
-            config_metrics = dict(
-                cli_config,
-                learning_rate=cast(float, optimizer.param_groups[0]["lr"]),
-                model=model_config,
-                environment=env_kwargs,
-            )
+            config_metrics = dict(cli_config, learning_rate=cast(float, optimizer.param_groups[0]["lr"]))
             # W&B's step advances for the startup record; use the checkpoint iteration for charts.
             tracker.define_metric("*", step_metric="iteration")
             tracker.log({"iteration": start_iteration, **flatten_metrics(config_metrics, "config/")})
