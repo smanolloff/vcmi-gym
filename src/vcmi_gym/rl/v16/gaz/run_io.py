@@ -16,17 +16,19 @@ if TYPE_CHECKING:
     from wandb.sdk.wandb_run import Run
 
 
-type Metric = int | float | bool
+type Metric = int | float
 
 
 def flatten_metrics(metrics: Mapping[str, object], prefix: str = "") -> dict[str, Metric]:
-    """Turn nested iteration counters into dashboard keys without changing stdout JSON."""
+    """Turn nested scalars into dashboard keys, encoding booleans as integers."""
     result: dict[str, Metric] = {}
     for name, value in metrics.items():
         key = f"{prefix}{name}"
         if isinstance(value, Mapping):
             result.update(flatten_metrics(cast(Mapping[str, object], value), f"{key}/"))
-        elif isinstance(value, (int, float, bool)):
+        elif isinstance(value, bool):
+            result[key] = int(value)
+        elif isinstance(value, (int, float)):
             result[key] = value
     return result
 

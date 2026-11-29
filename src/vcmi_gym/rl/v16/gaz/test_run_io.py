@@ -35,6 +35,16 @@ class RunIOTest(unittest.TestCase):
             {"iteration": 4, "learner/policy_loss": 1.2, "selfplay/inference/policy_value/graphs": 23},
         )
 
+    def test_flattens_config_booleans_as_integer_metrics(self) -> None:
+        """Do not send booleans or paths as W&B time-series values."""
+        result = flatten_metrics(
+            {"depth": 8, "root_batching": True, "model": {"dropout_enabled": False}, "weights": Path("latest.pt")},
+            "config/",
+        )
+        self.assertEqual(result, {"config/depth": 8, "config/root_batching": 1, "config/model/dropout_enabled": 0})
+        self.assertIs(type(result["config/root_batching"]), int)
+        self.assertIs(type(result["config/model/dropout_enabled"]), int)
+
     def test_interval_includes_first_and_final_iterations(self) -> None:
         """Run both ends of an invocation even when its interval is long."""
         self.assertTrue(interval_due(None, 10, 30, final=False))

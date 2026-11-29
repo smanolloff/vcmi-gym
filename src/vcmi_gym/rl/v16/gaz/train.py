@@ -172,6 +172,15 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                     config={"training": cli_config, "model": model_config, "environment": env_kwargs},
                 )
             )
+            config_metrics = dict(
+                cli_config,
+                learning_rate=cast(float, optimizer.param_groups[0]["lr"]),
+                model=model_config,
+                environment=env_kwargs,
+            )
+            # W&B's step advances for the startup record; use the checkpoint iteration for charts.
+            tracker.define_metric("*", step_metric="iteration")
+            tracker.log({"iteration": start_iteration, **flatten_metrics(config_metrics, "config/")})
         if destination is not None:
             s3 = services.enter_context(open_s3(args.s3_region))
     batch_kwargs: _BatchOptions = {
@@ -295,7 +304,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                 last_eval = perf_counter()
             print(json.dumps(metrics, sort_keys=True), flush=True)
             if tracker is not None:
-                tracker.log(flatten_metrics(metrics), step=iteration)
+                tracker.log(flatten_metrics(metrics))
 
         iterations = (
             count(start_iteration + 1) if end_iteration is None else range(start_iteration + 1, end_iteration + 1)
