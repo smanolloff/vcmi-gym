@@ -253,20 +253,30 @@ function copy_checkpoint() {
     )
 }
 
-function setboot() {
-    cat <<EOL >/root/onstart.sh
+setboot() {
+    {
+        cat <<'BOOT'
 #!/bin/bash
 # Logs are in /var/log/onstart.log
-
 set -x
 
-# For tracking reboots
 date +'BOOTED_AT=%FT%T%z' >> ~/.bashrc
-
 service cron start || :
+BOOT
 
-tmux new-session -d "set -x; source ~/.simorc; tmux rename-window $VASTAI_INSTANCE_ID:REBOOTED; set_label REBOOTED; cd $PWD; $*; exec $SHELL"
-EOL
+        printf 'tmux new-session -d bash -c %q' '
+            set -x
+            source ~/.simorc
+            tmux rename-window "$1:REBOOTED"
+            set_label REBOOTED
+            cd -- "$2" || exit
+            shift 2
+            "$@"
+            exec "${SHELL:-/bin/bash}"
+        '
+        printf ' %q' setboot "$VASTAI_INSTANCE_ID" "$PWD" "$@"
+        printf '\n'
+    } > /root/onstart.sh
 }
 
 function retry_until_sigint() {
@@ -275,7 +285,7 @@ function retry_until_sigint() {
     local i=0
     while true; do
         tmux rename-window $VASTAI_INSTANCE_ID:$run_id || :
-        bash -x /workspace/vcmi-gym/misc/vastai/docker/runcmd.sh $*
+        bash -x /workspace/vcmi-gym/misc/vastai/docker/runcmd.sh "$@"
         if [ $? -eq 130 ]; then
             echo "Interrupt detected, will NOT retry"
             set_label IDLE

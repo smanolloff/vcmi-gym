@@ -18,6 +18,6 @@ set +x
 set -x
 
 # XXX: do NOT use exec here (does not call trap)
-$@
+"$@"
 
 echo "PROGRAM EXIT CODE: $?"
