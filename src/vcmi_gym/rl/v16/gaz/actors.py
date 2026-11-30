@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
+import sys
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -76,6 +77,8 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
     seed = env_kwargs["seed"]
     assert isinstance(seed, int), seed
     rng = np.random.default_rng(seed)
+    kwargs = {"opponent": "OTHER_ENV", **env_kwargs}
+    print(f"GAZ worker {os.getpid()}: creating VcmiEnv with kwargs {kwargs!r}", file=sys.stderr, flush=True)
     if "opponent" in env_kwargs:
         fixed = FixedOpponentSession(**env_kwargs)
         run_batches(conn, fixed, rng, max_moves, native_opponent=True)

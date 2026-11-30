@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -17,10 +18,15 @@ from .model import load_config, load_model
 from .tree import SearchConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Generator, Iterable
+    from multiprocessing.process import BaseProcess
 
     from ..gnn_model import Observation
     from .actors import Sample
+    from .inference import PipeEndpoint
+
+
+type ArenaWorkers = dict[str | None, dict[PipeEndpoint, BaseProcess]]
 
 
 class _Args(Protocol):
@@ -59,9 +65,36 @@ class MatchOptions:
     seed: int
 
 
+@contextmanager
+def arena_workers(
+    options: MatchOptions, env_kwargs: dict[str, object], *, native_opponent: bool, timeout: int | None = None
+) -> Generator[ArenaWorkers]:
+    """Own the fixed-side worker pools for an arena mode."""
+    assert options.games >= 2 and options.games % 2 == 0, options.games
+    roles = ("attacker", "defender") if native_opponent else (None,)
+    games = options.games // len(roles)
+    if timeout is None:
+        user_timeout = -1
+        vcmi_timeout = cast(int, env_kwargs.get("vcmi_timeout", 0))
+        if 0 < vcmi_timeout < 600:
+            vcmi_timeout = 600
+    else:
+        user_timeout = vcmi_timeout = timeout
+    with ExitStack() as pools:
+        workers: ArenaWorkers = {}
+        for role in roles:
+            kwargs = dict(env_kwargs, seed=options.seed, user_timeout=user_timeout, vcmi_timeout=vcmi_timeout)
+            if role is not None:
+                kwargs.update(role=role, opponent="BattleAI", opponent_model=None)
+            workers[role] = pools.enter_context(
+                game_workers(kwargs, workers=min(options.workers, games), max_moves=options.max_moves)
+            )
+        yield workers
+
+
 def run_match(
     options: MatchOptions,
-    env_kwargs: dict[str, object],
+    actors: dict[PipeEndpoint, BaseProcess],
     predict: Predict,
     config: SearchConfig,
     mode: str,
@@ -70,7 +103,7 @@ def run_match(
     role: str | None = None,
     prefix: str = "",
 ) -> dict[str, object]:
-    """Start a fresh fixed-assignment worker pool for one mode and role."""
+    """Collect a fixed-assignment batch from an existing worker pool."""
     label = f"{prefix}{mode} ({role})" if role else f"{prefix}{mode}"
     started = perf_counter()
     completed = 0
@@ -90,22 +123,18 @@ def run_match(
 
     if options.progress_interval:
         print(f"{label}: starting {games} games", file=sys.stderr, flush=True)
-    battle_kwargs = dict(env_kwargs, seed=options.seed)
-    if role:
-        battle_kwargs.update(role=role, opponent="BattleAI", opponent_model=None)
-    with game_workers(battle_kwargs, workers=min(options.workers, games), max_moves=options.max_moves) as actors:
-        stats = collect_games(
-            actors,
-            predict,
-            config,
-            games=games,
-            mode="policy" if mode == "greedy" else "search",
-            max_batch=options.inference_batch,
-            batch_wait=options.batch_wait_ms / 1000,
-            on_game=on_game,
-            on_progress=progress if options.progress_interval else None,
-            progress_interval=options.progress_interval,
-        )
+    stats = collect_games(
+        actors,
+        predict,
+        config,
+        games=games,
+        mode="policy" if mode == "greedy" else "search",
+        max_batch=options.inference_batch,
+        batch_wait=options.batch_wait_ms / 1000,
+        on_game=on_game,
+        on_progress=progress if options.progress_interval else None,
+        progress_interval=options.progress_interval,
+    )
     stats["seconds"] = perf_counter() - started
     stats["win_rate"] = cast(int, stats["wins"]) / games
     return stats
@@ -113,7 +142,7 @@ def run_match(
 
 def run_arena(
     options: MatchOptions,
-    env_kwargs: dict[str, object],
+    workers: ArenaWorkers,
     candidate: GNNInference,
     baseline: GNNInference | None,
     search: SearchConfig,
@@ -122,7 +151,6 @@ def run_arena(
     prefix: str = "",
 ) -> dict[str, object]:
     """Evaluate on both sides against BattleAI or a frozen greedy neural opponent."""
-    assert options.games >= 2 and options.games % 2 == 0, options.games
 
     def predict(kind: str, observations: list[Observation]) -> Prediction:
         if kind == "baseline":
@@ -131,10 +159,12 @@ def run_arena(
         return candidate(kind, observations)
 
     if baseline is not None:
-        return run_match(options, env_kwargs, predict, search, mode, games=options.games, prefix=prefix)
+        return run_match(options, workers[None], predict, search, mode, games=options.games, prefix=prefix)
 
     by_side = {
-        role: run_match(options, env_kwargs, predict, search, mode, games=options.games // 2, role=role, prefix=prefix)
+        role: run_match(
+            options, workers[role], predict, search, mode, games=options.games // 2, role=role, prefix=prefix
+        )
         for role in ("attacker", "defender")
     }
     stats = dict[str, object](
@@ -185,7 +215,8 @@ def evaluate(args: _Args) -> None:
     )
     modes = ("greedy", "search") if args.mode == "compare" else (args.mode,)
     for mode in modes:
-        stats = run_arena(options, env_kwargs, candidate, baseline, search, mode)
+        with arena_workers(options, env_kwargs, native_opponent=baseline is None) as workers:
+            stats = run_arena(options, workers, candidate, baseline, search, mode)
         stats.update(
             mode=mode,
             weights=str(args.weights),

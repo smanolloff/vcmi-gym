@@ -270,7 +270,7 @@ class PyConnector:
         module = cast(
             _ConnectorModule, cast(object, import_module(f"...connectors.{_NATIVE_PACKAGE}.connector_v16", __package__))
         )
-        print("VCMI connector kwargs: %s" % kwargs)
+        # print("VCMI connector kwargs: %s" % kwargs)
         self.logger.debug("VCMI connector kwargs: %s", kwargs)
         self._connector = module.ThreadConnector(
             maxlogs=self.maxlogs,

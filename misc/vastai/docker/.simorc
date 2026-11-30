@@ -274,7 +274,8 @@ BOOT
             "$@"
             exec "${SHELL:-/bin/bash}"
         '
-        printf ' %q' setboot "$VASTAI_INSTANCE_ID" "$PWD" "$@"
+        # Set the tmux's new-session script ARGV: $0="(setboot)" $1=instance_id $2=pwd
+        printf ' %q' "(setboot)" "$VASTAI_INSTANCE_ID" "$PWD" "$@"
         printf '\n'
     } > /root/onstart.sh
 }

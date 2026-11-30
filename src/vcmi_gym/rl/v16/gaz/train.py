@@ -10,13 +10,13 @@ from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from itertools import count
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 from .actors import Sample, collect_games, game_workers
-from .evaluate import MatchOptions, run_arena
+from .evaluate import MatchOptions, arena_workers, run_arena
 from .inference import GNNInference, InferenceProfile
 
 if TYPE_CHECKING:
@@ -194,20 +194,31 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
     )
     eval_config = replace(config, gumbel_scale=0.0)
 
-    def evaluate_arena(prefix: str) -> dict[str, object]:
-        return {
-            key: run_arena(arena_options, env_kwargs, inference, baseline, eval_config, mode, prefix=f"{prefix} arena ")
-            for key, mode in (("policy", "greedy"), ("search", "search"))
-            if args.eval_mode in ("compare", mode)
-        }
-
     actor_args = dict(env_kwargs, seed=args.seed + start_iteration * args.workers)
     end_iteration = None if args.iterations is None else start_iteration + args.iterations
     if args.resume:
         report(f"Resuming after iteration {start_iteration} from {args.resume}")
     report(f"Starting {args.workers} self-play workers")
     start = perf_counter()
-    with game_workers(actor_args, workers=args.workers, max_moves=args.max_moves) as actors:
+    with ExitStack() as pools:
+        actors = pools.enter_context(game_workers(actor_args, workers=args.workers, max_moves=args.max_moves))
+        arena_pools = {
+            mode: pools.enter_context(
+                arena_workers(
+                    arena_options, env_kwargs, native_opponent=baseline is None, timeout=600 + ceil(args.eval_interval)
+                )
+            )
+            for mode in ("greedy", "search")
+            if args.eval_games and args.eval_mode in ("compare", mode)
+        }
+
+        def evaluate_arena(prefix: str) -> dict[str, object]:
+            return {
+                "policy" if mode == "greedy" else mode: run_arena(
+                    arena_options, workers, inference, baseline, eval_config, mode, prefix=f"{prefix} arena "
+                )
+                for mode, workers in arena_pools.items()
+            }
 
         def run_iteration(iteration: int, start: float) -> None:
             nonlocal last_eval, last_upload
