@@ -77,8 +77,7 @@ def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int
     seed = env_kwargs["seed"]
     assert isinstance(seed, int), seed
     rng = np.random.default_rng(seed)
-    kwargs = {"opponent": "OTHER_ENV", **env_kwargs}
-    print(f"GAZ worker {os.getpid()}: creating VcmiEnv with kwargs {kwargs!r}", file=sys.stderr, flush=True)
+
     if "opponent" in env_kwargs:
         fixed = FixedOpponentSession(**env_kwargs)
         run_batches(conn, fixed, rng, max_moves, native_opponent=True)
@@ -232,6 +231,14 @@ def game_workers(
     seed = env_kwargs["seed"]
     assert isinstance(seed, int), seed
     assert workers >= 1, workers
+    shared_kwargs = {"opponent": "OTHER_ENV", **env_kwargs}
+    del shared_kwargs["seed"]
+    print(
+        f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) "
+        f"with shared kwargs {shared_kwargs!r}",
+        file=sys.stderr,
+        flush=True,
+    )
     ctx = mp.get_context("spawn")
     actors: dict[PipeEndpoint, BaseProcess] = {}
     completed = False

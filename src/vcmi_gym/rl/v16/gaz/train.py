@@ -71,6 +71,7 @@ class _TrainingArgs(Protocol):
     torch_threads: int
     eval_games: int
     eval_mode: str
+    persistent_eval_workers: bool
     eval_baseline_weights: Path | None
     eval_interval: float
     env_index: int
@@ -193,6 +194,8 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         seed=args.seed + 1_000_000,
     )
     eval_config = replace(config, gumbel_scale=0.0)
+    eval_timeout = 600 + ceil(args.eval_interval)
+    eval_modes = tuple(mode for mode in ("greedy", "search") if args.eval_games and args.eval_mode in ("compare", mode))
 
     actor_args = dict(env_kwargs, seed=args.seed + start_iteration * args.workers)
     end_iteration = None if args.iterations is None else start_iteration + args.iterations
@@ -204,20 +207,26 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         actors = pools.enter_context(game_workers(actor_args, workers=args.workers, max_moves=args.max_moves))
         arena_pools = {
             mode: pools.enter_context(
-                arena_workers(
-                    arena_options, env_kwargs, native_opponent=baseline is None, timeout=600 + ceil(args.eval_interval)
-                )
+                arena_workers(arena_options, env_kwargs, native_opponent=baseline is None, timeout=eval_timeout)
             )
-            for mode in ("greedy", "search")
-            if args.eval_games and args.eval_mode in ("compare", mode)
+            for mode in eval_modes
+            if args.persistent_eval_workers
         }
 
         def evaluate_arena(prefix: str) -> dict[str, object]:
             return {
                 "policy" if mode == "greedy" else mode: run_arena(
-                    arena_options, workers, inference, baseline, eval_config, mode, prefix=f"{prefix} arena "
+                    arena_options,
+                    env_kwargs,
+                    inference,
+                    baseline,
+                    eval_config,
+                    mode,
+                    prefix=f"{prefix} arena ",
+                    workers=arena_pools.get(mode),
+                    timeout=eval_timeout,
                 )
-                for mode, workers in arena_pools.items()
+                for mode in eval_modes
             }
 
         def run_iteration(iteration: int, start: float) -> None:
@@ -375,6 +384,9 @@ def main() -> None:
     )
     parser.add_argument("--profile", action="store_true", help="include self-play timing breakdowns in iteration JSON")
     parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode against BattleAI")
+    parser.add_argument(
+        "--persistent-eval-workers", action="store_true", help="start all arena pools up front and reuse them"
+    )
     parser.add_argument(
         "--eval-mode",
         choices=("greedy", "search", "compare"),
