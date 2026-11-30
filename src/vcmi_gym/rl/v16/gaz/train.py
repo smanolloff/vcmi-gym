@@ -13,7 +13,7 @@ from itertools import count
 from math import ceil, isfinite
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict, cast
 
 from .actors import Sample, collect_games, game_workers
 from .evaluate import MatchOptions, arena_workers, run_arena
@@ -64,6 +64,9 @@ class _TrainingArgs(Protocol):
     train_batch: int
     replay_size: int
     learning_rate: float | None
+    lr_final: float | None
+    lr_decay_iterations: int | None
+    lr_reset: bool
     inference_batch: int
     batch_wait_ms: float
     progress_interval: float
@@ -79,11 +82,30 @@ class _TrainingArgs(Protocol):
     seed: int
 
 
+class LearningRateSchedule(TypedDict):
+    """Linear decay between the first and last scheduled learner phases."""
+
+    initial: float
+    final: float
+    first_iteration: int
+    iterations: int
+
+
+def scheduled_learning_rate(schedule: LearningRateSchedule, iteration: int) -> float:
+    """Return the rate for one iteration, holding the final rate after decay."""
+    elapsed = iteration - schedule["first_iteration"]
+    if elapsed >= schedule["iterations"] - 1:
+        return schedule["final"]
+    fraction = elapsed / (schedule["iterations"] - 1)
+    return schedule["initial"] + fraction * (schedule["final"] - schedule["initial"])
+
+
 class _Checkpoint(TypedDict):
     model: dict[str, Tensor]
     optimizer: dict[str, object]
     rng: dict[str, object]
     iteration: int
+    learning_rate_schedule: NotRequired[LearningRateSchedule | None]
 
 
 class _BatchOptions(TypedDict):
@@ -137,15 +159,33 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate if args.learning_rate is not None else 3e-4)
     replay: deque[Sample] = deque(maxlen=args.replay_size)
     start_iteration = 0
+    schedule: LearningRateSchedule | None = None
+    use_cli_rate = args.resume is None or args.lr_reset
+    constant_rate = args.learning_rate if use_cli_rate and args.lr_decay_iterations is None else None
     if args.resume:
         saved = cast(_Checkpoint, torch.load(args.resume, weights_only=True, map_location="cpu"))
         load_model_state(model, saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
-        if args.learning_rate is not None:
-            for group in optimizer.param_groups:
-                group["lr"] = args.learning_rate
+        if not use_cli_rate:
+            schedule = saved.get("learning_rate_schedule")
         rng.bit_generator.state = saved["rng"]
         start_iteration = saved["iteration"]
+
+    if use_cli_rate and args.lr_decay_iterations is not None:
+        assert args.learning_rate is not None and args.lr_final is not None
+        schedule = {
+            "initial": args.learning_rate,
+            "final": args.lr_final,
+            "first_iteration": start_iteration + 1,
+            "iterations": args.lr_decay_iterations,
+        }
+
+    def set_learning_rate(iteration: int) -> float:
+        rate = scheduled_learning_rate(schedule, iteration) if schedule is not None else constant_rate
+        if rate is not None:
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+        return cast(float, optimizer.param_groups[0]["lr"])
 
     config = SearchConfig(
         args.simulations,
@@ -159,7 +199,9 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         key: str(value) if isinstance(value, (Path, S3Destination)) else value
         for key, value in cast(dict[str, object], vars(args)).items()
     }
-    cli_config["learning_rate"] = cast(float, optimizer.param_groups[0]["lr"])
+    cli_config["learning_rate"] = set_learning_rate(start_iteration + 1)
+    cli_config["lr_final"] = schedule["final"] if schedule is not None else None
+    cli_config["lr_decay_iterations"] = schedule["iterations"] if schedule is not None else None
     print(f"GAZ training config: {json.dumps(cli_config, sort_keys=True)}", file=sys.stderr, flush=True)
     tracker = None
     destination = args.s3_uri
@@ -270,7 +312,11 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
             collection["seconds"] = perf_counter() - start
             if profile is not None:
                 collection["inference_profile"] = asdict(profile)
-            report(f"{prefix} learner: starting {args.updates} updates with {len(replay):,} replay positions")
+            learning_rate = set_learning_rate(iteration)
+            report(
+                f"{prefix} learner: starting {args.updates} updates with {len(replay):,} replay positions "
+                f"(lr={learning_rate:g})"
+            )
             learner_start = perf_counter()
             next_update_report = learner_start + interval
 
@@ -291,6 +337,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                 batch_size=args.train_batch,
                 on_update=learner_progress if interval else None,
             )
+            update["learning_rate"] = learning_rate
             if not args.dry_run:
                 report(f"{prefix} saving checkpoints to {args.output_dir}")
                 state = model.state_dict()
@@ -300,6 +347,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                         "iteration": iteration,
                         "model": state,
                         "optimizer": optimizer.state_dict(),
+                        "learning_rate_schedule": schedule,
                         "rng": rng.bit_generator.state,
                     },
                     args.output_dir / "trainer.pt",
@@ -383,6 +431,9 @@ def main() -> None:
     parser.add_argument(
         "--learning-rate", type=float, help="AdamW learning rate (default: 3e-4 for new runs, saved rate on resume)"
     )
+    parser.add_argument("--lr-final", type=float, help="final learning rate for linear decay")
+    parser.add_argument("--lr-decay-iterations", type=int, help="iterations from initial to final rate, inclusive")
+    parser.add_argument("--lr-reset", action="store_true", help="apply the specified rate or decay schedule on resume")
     parser.add_argument("--inference-batch", type=int, default=64, help="maximum graphs per shared forward")
     parser.add_argument("--batch-wait-ms", type=float, default=1.0)
     parser.add_argument("--torch-threads", type=int, default=1)
@@ -432,6 +483,13 @@ def main() -> None:
         parser.error("batch wait and Gumbel scale must be finite and nonnegative")
     if args.learning_rate is not None and (not isfinite(args.learning_rate) or args.learning_rate <= 0):
         parser.error("learning-rate must be finite and positive when specified")
+    if args.lr_reset and (args.resume is None or args.learning_rate is None):
+        parser.error("--lr-reset requires --resume and --learning-rate")
+    if args.lr_final is not None or args.lr_decay_iterations is not None:
+        if args.learning_rate is None or args.lr_final is None or args.lr_decay_iterations is None:
+            parser.error("linear decay requires --learning-rate, --lr-final, and --lr-decay-iterations")
+        if args.lr_decay_iterations < 2 or not (isfinite(args.lr_final) and 0 < args.lr_final <= args.learning_rate):
+            parser.error("linear decay requires at least two iterations and 0 < lr-final <= learning-rate")
     if not all(isfinite(v) and v >= 0 for v in (args.progress_interval, args.s3_interval, args.eval_interval)):
         parser.error("progress-interval, s3-interval, and eval-interval must be finite and nonnegative")
     train(args)

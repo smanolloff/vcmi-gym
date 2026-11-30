@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 
 from .actors import army_efficiency, label_game
 from .test_gaz import FixedNoise
+from .train import LearningRateSchedule, scheduled_learning_rate
 from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
 
 if TYPE_CHECKING:
@@ -298,6 +299,14 @@ class ModelStateTest(unittest.TestCase):
 
 class LearnerTest(unittest.TestCase):
     """Check the learner's ragged policy objective."""
+
+    def test_learning_rate_decay_uses_absolute_iterations_and_holds_final_rate(self) -> None:
+        """Continue a schedule from its original start when resuming later."""
+        schedule: LearningRateSchedule = {"initial": 0.001, "final": 0.0001, "first_iteration": 8, "iterations": 3}
+        self.assertEqual(scheduled_learning_rate(schedule, 8), 0.001)
+        self.assertAlmostEqual(scheduled_learning_rate(schedule, 9), 0.00055)
+        self.assertEqual(scheduled_learning_rate(schedule, 10), 0.0001)
+        self.assertEqual(scheduled_learning_rate(schedule, 11), 0.0001)
 
     def test_ragged_policy_loss_matches_independent_log_softmax(self) -> None:
         """Normalize the policy loss per graph with finite gradients."""
