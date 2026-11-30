@@ -63,7 +63,7 @@ class _TrainingArgs(Protocol):
     updates: int
     train_batch: int
     replay_size: int
-    learning_rate: float
+    learning_rate: float | None
     inference_batch: int
     batch_wait_ms: float
     progress_interval: float
@@ -134,13 +134,16 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         if args.eval_games and args.eval_baseline_weights is not None
         else None
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate if args.learning_rate is not None else 3e-4)
     replay: deque[Sample] = deque(maxlen=args.replay_size)
     start_iteration = 0
     if args.resume:
         saved = cast(_Checkpoint, torch.load(args.resume, weights_only=True, map_location="cpu"))
         load_model_state(model, saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
+        if args.learning_rate is not None:
+            for group in optimizer.param_groups:
+                group["lr"] = args.learning_rate
         rng.bit_generator.state = saved["rng"]
         start_iteration = saved["iteration"]
 
@@ -152,6 +155,12 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         root_only_checkpointing=args.root_only_checkpointing,
         root_batching=args.root_batching,
     )
+    cli_config = {
+        key: str(value) if isinstance(value, (Path, S3Destination)) else value
+        for key, value in cast(dict[str, object], vars(args)).items()
+    }
+    cli_config["learning_rate"] = cast(float, optimizer.param_groups[0]["lr"])
+    print(f"GAZ training config: {json.dumps(cli_config, sort_keys=True)}", file=sys.stderr, flush=True)
     tracker = None
     destination = args.s3_uri
     s3 = None
@@ -160,10 +169,6 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
     if not args.dry_run:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if args.wandb:
-            cli_config = {
-                key: str(value) if isinstance(value, (Path, S3Destination)) else value
-                for key, value in cast(dict[str, object], vars(args)).items()
-            }
             tracker = services.enter_context(
                 open_wandb(
                     project=args.wandb_project,
@@ -173,10 +178,10 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                     config={"training": cli_config, "model": model_config, "environment": env_kwargs},
                 )
             )
-            config_metrics = dict(cli_config, learning_rate=cast(float, optimizer.param_groups[0]["lr"]))
+
             # W&B's step advances for the startup record; use the checkpoint iteration for charts.
             tracker.define_metric("*", step_metric="iteration")
-            tracker.log({"iteration": start_iteration, **flatten_metrics(config_metrics, "config/")})
+            tracker.log({"iteration": start_iteration, **flatten_metrics(cli_config, "config/")})
         if destination is not None:
             s3 = services.enter_context(open_s3(args.s3_region))
     batch_kwargs: _BatchOptions = {
@@ -375,7 +380,9 @@ def main() -> None:
     parser.add_argument("--updates", type=int, default=16)
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--replay-size", type=int, default=8192, help="maximum stored positions")
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument(
+        "--learning-rate", type=float, help="AdamW learning rate (default: 3e-4 for new runs, saved rate on resume)"
+    )
     parser.add_argument("--inference-batch", type=int, default=64, help="maximum graphs per shared forward")
     parser.add_argument("--batch-wait-ms", type=float, default=1.0)
     parser.add_argument("--torch-threads", type=int, default=1)
@@ -421,11 +428,10 @@ def main() -> None:
         parser.error("counts and seed must be positive, with games >= workers")
     if min(args.max_moves, args.eval_games, args.env_index) < 0 or args.eval_games % 2:
         parser.error("max-moves and env-index must be nonnegative, and eval-games must be nonnegative and even")
-    if (
-        not all(isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.learning_rate))
-        or not args.learning_rate
-    ):
-        parser.error("require finite nonnegative batch wait and Gumbel scale, and positive learning rate")
+    if not all(isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale)):
+        parser.error("batch wait and Gumbel scale must be finite and nonnegative")
+    if args.learning_rate is not None and (not isfinite(args.learning_rate) or args.learning_rate <= 0):
+        parser.error("learning-rate must be finite and positive when specified")
     if not all(isfinite(v) and v >= 0 for v in (args.progress_interval, args.s3_interval, args.eval_interval)):
         parser.error("progress-interval, s3-interval, and eval-interval must be finite and nonnegative")
     train(args)
