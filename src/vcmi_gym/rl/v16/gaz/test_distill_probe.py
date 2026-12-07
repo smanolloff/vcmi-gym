@@ -27,7 +27,7 @@ from .distill_probe import (
     split_battles,
     target_weights,
 )
-from .rollouts import Branch, RolloutPair
+from .rollouts import Branch, RolloutPair, TeacherBranch
 
 if TYPE_CHECKING:
     from ..gnn_model import GNNModel, Observation
@@ -63,6 +63,25 @@ class DistillProbeTest(unittest.TestCase):
         np.testing.assert_allclose(target_weights(sample(1, 1), hard=False, anchor_logits=logits), [0.25, 0.75])
         np.testing.assert_array_equal(target_weights(sample(1, 0), hard=False, anchor_logits=logits), [0.75, 0.25])
         np.testing.assert_array_equal(target_weights(sample(1, 0), hard=True, anchor_logits=logits), [1, 0])
+
+    def test_verified_teacher_labels_the_third_action_and_anchors_unverified_moves(self) -> None:
+        """Use the measured teacher action, not the action chosen during collection."""
+        obs = cast("Observation", {"active_action_ids": np.array([3, 5, 42], dtype=np.int64)})
+        logits = np.zeros(3, dtype=np.float32)
+        position = Sample(obs, 0, np.full(3, 1 / 3, dtype=np.float32), 0.0, SearchMoves(0, 1))
+        greedy = Branch(0, False, 2)
+        search = Branch(0.1, False, 2)
+        for teacher_outcome, verified in (
+            (Branch(0.2, False, 2), True),
+            (Branch(0.2, True, 2), False),
+            (Branch(0.005, False, 2), False),
+        ):
+            with self.subTest(teacher_outcome=teacher_outcome):
+                paired = replace(position, rollout_pair=RolloutPair(greedy, search, TeacherBranch(42, teacher_outcome)))
+                got = target_weights(paired, hard=False, anchor_logits=logits, verified_gain=0.01)
+                np.testing.assert_allclose(got, [0, 0, 1] if verified else [1 / 3] * 3)
+                scores = score_policy([paired], [np.array([0, 0, 1], dtype=np.float32)], [logits], verified_gain=0.01)
+                self.assertEqual(scores["verified_teacher_matches"], int(verified))
 
     def test_policy_update_follows_the_selected_label(self) -> None:
         """The two losses must move identical starting logits in opposite directions."""

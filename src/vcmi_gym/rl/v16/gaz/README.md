@@ -125,6 +125,8 @@ Use `--summarize-rollouts-only --reuse-dataset path/to/dataset.pkl` with the ori
 
 Add `--rollout-teacher-simulations 128` (or another budget greater than `--simulations`) to compare a higher-budget search action on the same sampled roots. The higher-budget action is not played in the real game. It reuses the already measured continuation when it agrees with either tested action. `rollout_teacher` reports its action choices and deltas against both references, conditional on the collection search having disagreed with greedy.
 
+Reuse a dataset with higher-budget rollouts and pass `--verified-teacher-min-gain 0.01` to add `verified-teacher.pt`. It learns a one-hot higher-budget action only where both its branch and the greedy branch finish and its measured efficiency gain meets the threshold. On all other positions it matches the frozen warm-start distribution. Train and holdout remain split by battle; `verified_teacher_agreement` and `other_warm_start_agreement` measure success on the two groups. The filter uses recorded outcomes, so it is an offline labeling rule, not a way to choose actions at inference time.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.

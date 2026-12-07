@@ -57,21 +57,43 @@ def search_moves(sample: Sample) -> SearchMoves:
     return moves
 
 
+def verified_teacher_slot(sample: Sample, min_gain: float) -> int | None:
+    """Return the teacher action slot only when both branches finished and it beat greedy."""
+    pair = sample.rollout_pair
+    if pair is None or pair.greedy.cutoff or (teacher := pair.teacher) is None or teacher.outcome.cutoff:
+        return None
+    if teacher.outcome.efficiency - pair.greedy.efficiency < min_gain:
+        return None
+    ids = cast(NDArray[np.int64], sample.observation["active_action_ids"])
+    return int(np.flatnonzero(np.equal(ids, teacher.action)).item())
+
+
 def target_weights(
-    sample: Sample, *, hard: bool, anchor_logits: NDArray[np.float32] | None = None
+    sample: Sample,
+    *,
+    hard: bool,
+    anchor_logits: NDArray[np.float32] | None = None,
+    verified_gain: float | None = None,
 ) -> NDArray[np.float32]:
-    """Use the frozen prior on unchanged moves if anchoring, else a search target."""
+    """Build search labels or preserve the warm start on anchored positions."""
     moves = search_moves(sample)
-    if anchor_logits is not None and moves.played == moves.greedy:
-        assert anchor_logits.shape == sample.policy.shape, (anchor_logits.shape, sample.policy.shape)
-        weights = np.empty_like(anchor_logits)
-        np.exp(anchor_logits - float(anchor_logits.max()), out=weights)
-        weights /= float(weights.sum())
-        return weights
-    if not hard:
+    if verified_gain is not None:
+        assert anchor_logits is not None, "Verified teacher fit requires warm-start logits"
+        slot = verified_teacher_slot(sample, verified_gain)
+    elif anchor_logits is not None and moves.played == moves.greedy:
+        slot = None
+    elif hard:
+        slot = moves.played
+    else:
         return sample.policy.astype(np.float32, copy=False)
-    weights = np.zeros(sample.policy.size, dtype=np.float32)
-    weights[moves.played] = 1.0
+    if slot is not None:
+        weights = np.zeros(sample.policy.size, dtype=np.float32)
+        weights[slot] = 1.0
+        return weights
+    assert anchor_logits is not None and anchor_logits.shape == sample.policy.shape
+    weights = np.empty_like(anchor_logits)
+    np.exp(anchor_logits - float(anchor_logits.max()), out=weights)
+    weights /= float(weights.sum())
     return weights
 
 
@@ -87,6 +109,7 @@ def fit_policy(
     seed: int,
     on_update: Callable[[int], None] | None = None,
     anchor_logits: list[NDArray[np.float32]] | None = None,
+    verified_gain: float | None = None,
 ) -> None:
     """Run policy-only updates with a minibatch RNG shared across arms."""
     assert samples, "No multi-action training positions"
@@ -95,7 +118,8 @@ def fit_policy(
     optimizer: torch.optim.Optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     anchors = [None] * len(samples) if anchor_logits is None else anchor_logits
     weights = [
-        target_weights(sample, hard=hard, anchor_logits=ref) for sample, ref in zip(samples, anchors, strict=True)
+        target_weights(sample, hard=hard, anchor_logits=ref, verified_gain=verified_gain)
+        for sample, ref in zip(samples, anchors, strict=True)
     ]
     model.train()
     for step in range(1, updates + 1):
@@ -140,17 +164,29 @@ def policy_kl(reference: NDArray[np.float32], student: NDArray[np.float32]) -> f
 
 
 def score_policy(
-    samples: list[Sample], rows: list[NDArray[np.float32]], reference: list[NDArray[np.float32]]
+    samples: list[Sample],
+    rows: list[NDArray[np.float32]],
+    reference: list[NDArray[np.float32]],
+    *,
+    verified_gain: float | None = None,
 ) -> dict[str, int | float]:
     """Score agreement and policy drift separately on changed and unchanged moves."""
     counts = {"changed": 0, "unchanged": 0}
     matches = dict.fromkeys(counts, 0)
     kl_sums = dict.fromkeys(counts, 0.0)
+    verified_count = verified_matches = other_matches = 0
     for sample, logits, ref in zip(samples, rows, reference, strict=True):
         moves = search_moves(sample)
         group = "changed" if moves.greedy != moves.played else "unchanged"
         counts[group] += 1
-        matches[group] += int(np.argmax(logits)) == moves.played
+        action = int(np.argmax(logits))
+        matches[group] += action == moves.played
+        if verified_gain is not None:
+            if (slot := verified_teacher_slot(sample, verified_gain)) is not None:
+                verified_count += 1
+                verified_matches += action == slot
+            else:
+                other_matches += action == int(np.argmax(ref))
         if logits is not ref:
             kl_sums[group] += policy_kl(ref, logits)
     metrics: dict[str, int | float] = {}
@@ -160,6 +196,12 @@ def score_policy(
         if count:
             metrics[f"{group}_agreement"] = matches[group] / count
             metrics[f"{group}_mean_kl_from_warm_start"] = kl_sums[group] / count
+    if verified_gain is not None:
+        metrics.update(verified_teacher_positions=verified_count, verified_teacher_matches=verified_matches)
+        if verified_count:
+            metrics["verified_teacher_agreement"] = verified_matches / verified_count
+        if other_count := len(samples) - verified_count:
+            metrics["other_warm_start_agreement"] = other_matches / other_count
     return metrics
 
 
@@ -182,6 +224,7 @@ class Options(Protocol):
     updates: int
     measure_at: list[int]
     anchor_unchanged: bool
+    verified_teacher_min_gain: float | None
     summarize_rollouts_only: bool
     rollout_pairs_per_game: int
     rollout_sample_rate: float
@@ -334,7 +377,16 @@ def run_probe(options: Options) -> None:
     reference = {
         name: policy_rows(inference, samples, batch_size=options.train_batch) for name, samples in splits.items()
     }
-    warm_start = {name: score_policy(samples, reference[name], reference[name]) for name, samples in splits.items()}
+    verified_gain = options.verified_teacher_min_gain
+    warm_start = {
+        name: score_policy(samples, reference[name], reference[name], verified_gain=verified_gain)
+        for name, samples in splits.items()
+    }
+    if verified_gain is not None:
+        assert warm_start["train"]["verified_teacher_positions"] > 0, (
+            "No verified teacher improvements in training split"
+        )
+        metrics["verified_teacher_min_gain"] = verified_gain
     metrics.update(warm_start=warm_start["holdout"], learning_rate=options.learning_rate, updates=options.updates)
     del inference, teacher
 
@@ -348,7 +400,10 @@ def run_probe(options: Options) -> None:
         predictor = GNNInference(student, options.device)
         curves[arm][step] = {
             name: score_policy(
-                samples, policy_rows(predictor, samples, batch_size=options.train_batch), reference[name]
+                samples,
+                policy_rows(predictor, samples, batch_size=options.train_batch),
+                reference[name],
+                verified_gain=verified_gain,
             )
             for name, samples in splits.items()
         }
@@ -356,24 +411,27 @@ def run_probe(options: Options) -> None:
             atomic_save(student.state_dict(), options.output_dir / f"{arm}-u{step}.pt")
         student.train()
 
-    arms: list[tuple[str, bool, list[NDArray[np.float32]] | None]] = [("soft", False, None), ("hard", True, None)]
+    arms = ["soft", "hard"]
     if options.anchor_unchanged:
-        arms.append(("anchored-soft", False, reference["train"]))
-    for arm, hard, anchors in arms:
+        arms.append("anchored-soft")
+    if verified_gain is not None:
+        arms.append("verified-teacher")
+    for arm in arms:
         print(f"Fitting {arm} targets: {options.updates} updates", file=sys.stderr, flush=True)
         student = load_model(model_config, ignored_edges, options.device, options.weights)
         curves[arm] = {0: warm_start}
         fit_policy(
             student,
             train,
-            hard=hard,
+            hard=arm == "hard",
             device=options.device,
             updates=options.updates,
             batch_size=options.train_batch,
             learning_rate=options.learning_rate,
             seed=options.seed,
             on_update=partial(measure, arm, student),
-            anchor_logits=anchors,
+            anchor_logits=reference["train"] if arm in ("anchored-soft", "verified-teacher") else None,
+            verified_gain=verified_gain if arm == "verified-teacher" else None,
         )
         metrics[arm] = curves[arm][options.updates]["holdout"]
         atomic_save(student.state_dict(), options.output_dir / f"{arm}.pt")
@@ -428,6 +486,11 @@ def main() -> None:
         default=0,
         help="also compare a higher-budget search action at the sampled rollout roots",
     )
+    parser.add_argument(
+        "--verified-teacher-min-gain",
+        type=float,
+        help="fit an extra anchored student using only completed teacher rollouts that beat greedy by this amount",
+    )
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     options = cast(Options, cast(object, parser.parse_args()))
@@ -456,6 +519,10 @@ def main() -> None:
         parser.error(
             "paired rollouts collect fresh positions and cannot be combined with --reuse-dataset or --anchor-unchanged"
         )
+    if (gain := options.verified_teacher_min_gain) is not None and (
+        options.reuse_dataset is None or options.summarize_rollouts_only or not (isfinite(gain) and gain > 0)
+    ):
+        parser.error("--verified-teacher-min-gain requires fitting from --reuse-dataset and a finite positive gain")
     if options.env_index < 0 or not (isfinite(options.learning_rate) and options.learning_rate > 0):
         parser.error("env-index must be nonnegative and learning-rate must be finite and positive")
     run_probe(options)
