@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from math import log
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, patch
 
@@ -12,7 +18,16 @@ import torch
 
 from . import distill_probe
 from .actors import Sample, SearchMoves
-from .distill_probe import fit_policy, policy_kl, score_policy, split_battles, target_weights
+from .distill_probe import (
+    ProbeData,
+    fit_policy,
+    policy_kl,
+    save_rollout_report,
+    score_policy,
+    split_battles,
+    target_weights,
+)
+from .rollouts import Branch, RolloutPair
 
 if TYPE_CHECKING:
     from ..gnn_model import GNNModel, Observation
@@ -89,6 +104,28 @@ class DistillProbeTest(unittest.TestCase):
         self.assertEqual((scores["unchanged_positions"], scores["unchanged_agreement"]), (1, 0.0))
         self.assertGreater(scores["changed_mean_kl_from_warm_start"], 0)
         self.assertEqual(scores["unchanged_mean_kl_from_warm_start"], 0)
+
+    def test_rollout_report_preserves_the_split_and_exports_margins(self) -> None:
+        """Expose known search wins and losses without mixing the split-specific filters."""
+        obs = cast("Observation", {"active_action_ids": np.array([3, 5], dtype=np.int64)})
+        better = RolloutPair(Branch(0, False, 2), Branch(0.2, False, 2))
+        worse = RolloutPair(Branch(0, False, 2), Branch(-0.2, False, 2))
+        data = ProbeData(
+            "teacher",
+            [[replace(sample(1, 0), observation=obs, rollout_pair=better)]],
+            [[replace(sample(0, 1), observation=obs, rollout_pair=worse)]],
+        )
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            out = Path(directory)
+            metrics: dict[str, object] = {}
+            save_rollout_report(data, out, metrics)
+            summary = cast(dict[str, object], metrics["paired_rollouts"])
+            self.assertEqual(summary["complete_pairs"], 2)
+            self.assertEqual(summary["battle_bootstrap_95_interval"], [-0.2, 0.2])
+            rows = cast(list[dict[str, object]], json.loads((out / "rollout_pairs.json").read_text()))
+            self.assertEqual(
+                [(row["split"], row["target_probability_margin"]) for row in rows], [("train", 0.5), ("holdout", -0.5)]
+            )
 
     def test_policy_kl_uses_warm_start_as_reference(self) -> None:
         """Use the warm-start probabilities to weight the log ratios."""

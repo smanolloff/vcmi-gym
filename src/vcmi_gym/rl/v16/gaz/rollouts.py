@@ -79,13 +79,32 @@ def compare_rollouts[DecisionT: Decision, Checkpoint](
     return RolloutPair(greedy_result, search_result)
 
 
-def summarize_rollouts(pairs: list[RolloutPair]) -> dict[str, int | float]:
-    """Summarize paired efficiency deltas, excluding pairs with either branch capped."""
-    deltas = [
+def complete_deltas(pairs: list[RolloutPair]) -> list[float]:
+    """Return search-minus-greedy efficiency for pairs with two complete branches."""
+    return [
         pair.search.efficiency - pair.greedy.efficiency
         for pair in pairs
         if not (pair.greedy.cutoff or pair.search.cutoff)
     ]
+
+
+def battle_bootstrap(battles: list[list[RolloutPair]]) -> dict[str, int | list[float]]:
+    """Estimate uncertainty of the pair-weighted mean by resampling whole battles."""
+    complete = [deltas for pairs in battles if (deltas := complete_deltas(pairs))]
+    result: dict[str, int | list[float]] = {"battles_with_complete_pairs": len(complete)}
+    if len(complete) >= 2:
+        totals = np.array([sum(deltas) for deltas in complete], dtype=np.float64)
+        counts = np.array([len(deltas) for deltas in complete], dtype=np.int64)
+        indices = np.random.default_rng(1).integers(len(complete), size=(10000, len(complete)))
+        means = totals[indices].sum(axis=1) / counts[indices].sum(axis=1)
+        bounds = np.quantile(means, [0.025, 0.975])
+        result["battle_bootstrap_95_interval"] = [float(bounds.item(0)), float(bounds.item(1))]
+    return result
+
+
+def summarize_rollouts(pairs: list[RolloutPair]) -> dict[str, int | float]:
+    """Summarize paired efficiency deltas, excluding pairs with either branch capped."""
+    deltas = complete_deltas(pairs)
     summary: dict[str, int | float] = {
         "pairs": len(pairs),
         "complete_pairs": len(deltas),

@@ -22,7 +22,7 @@ from .actors import Sample, SearchMoves, collect_games, game_workers
 from .inference import GNNInference, graph_batch
 from .learning import policy_loss
 from .model import load_config, load_model
-from .rollouts import RolloutConfig, RolloutPair, summarize_rollouts
+from .rollouts import RolloutConfig, RolloutPair, battle_bootstrap, summarize_rollouts
 from .train import atomic_save
 from .tree import SearchConfig
 
@@ -182,6 +182,7 @@ class Options(Protocol):
     updates: int
     measure_at: list[int]
     anchor_unchanged: bool
+    summarize_rollouts_only: bool
     rollout_pairs_per_game: int
     rollout_sample_rate: float
     rollout_max_plies: int
@@ -193,15 +194,19 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
     """Export paired results with indices into the saved dataset splits."""
     pairs: list[RolloutPair] = []
     rows: list[dict[str, object]] = []
-    sampled_battles = 0
+    battle_pairs: list[list[RolloutPair]] = []
+    margins: dict[str, list[tuple[float, RolloutPair]]] = {"train": [], "holdout": []}
     for split, battles in (("train", data.train), ("holdout", data.holdout)):
         for battle_index, battle in enumerate(battles):
-            previous_pairs = len(pairs)
+            current: list[RolloutPair] = []
             for ply, sample in enumerate(battle):
                 if (pair := sample.rollout_pair) is not None:
                     moves = search_moves(sample)
                     ids = cast(NDArray[np.int64], sample.observation["active_action_ids"])
                     pairs.append(pair)
+                    current.append(pair)
+                    margin = float(sample.policy.item(moves.played)) - float(sample.policy.item(moves.greedy))
+                    margins[split].append((margin, pair))
                     rows.append(
                         {
                             "split": split,
@@ -210,11 +215,27 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
                             "player": sample.player,
                             "greedy_action": int(ids.item(moves.greedy)),
                             "search_action": int(ids.item(moves.played)),
+                            "target_probability_margin": margin,
                             **asdict(pair),
                         }
                     )
-            sampled_battles += len(pairs) > previous_pairs
-    metrics["paired_rollouts"] = summarize_rollouts(pairs) | {"sampled_battles": sampled_battles}
+            if current:
+                battle_pairs.append(current)
+    metrics["paired_rollouts"] = (
+        summarize_rollouts(pairs) | {"sampled_battles": len(battle_pairs)} | battle_bootstrap(battle_pairs)
+    )
+    metrics["rollout_target_margin"] = {
+        split: {
+            "all": summarize_rollouts([pair for _, pair in entries]),
+            **{
+                f"margin_at_least_{threshold:g}": summarize_rollouts(
+                    [pair for margin, pair in entries if margin >= threshold]
+                )
+                for threshold in (0.0, 0.1, 0.25)
+            },
+        }
+        for split, entries in margins.items()
+    }
     (output_dir / "rollout_pairs.json").write_text(json.dumps(rows, sort_keys=True) + "\n")
     save_metrics(output_dir, metrics)
 
@@ -233,14 +254,22 @@ def run_probe(options: Options) -> None:
     ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
     with options.weights.open("rb") as source:
         teacher_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
-    teacher = load_model(model_config, ignored_edges, options.device, options.weights)
     options.output_dir.mkdir(parents=True, exist_ok=False)
     metrics: dict[str, object] = {"teacher_sha256": teacher_sha256}
+    data: ProbeData | None = None
     if options.reuse_dataset is not None:
         with options.reuse_dataset.open("rb") as source:
             data = ProbeData(*cast(tuple[str, list[list[Sample]], list[list[Sample]]], pickle.load(source)))
         assert data.teacher_sha256 == teacher_sha256, "Dataset was collected from a different checkpoint"
-    else:
+    if options.summarize_rollouts_only:
+        assert data is not None
+        assert any(sample.rollout_pair is not None for battle in data.train + data.holdout for sample in battle), (
+            "Dataset has no paired rollouts"
+        )
+        save_rollout_report(data, options.output_dir, metrics)
+        return
+    teacher = load_model(model_config, ignored_edges, options.device, options.weights)
+    if data is None:
         battles: list[list[Sample]] = []
 
         def record(battle: Iterable[Sample]) -> None:
@@ -341,6 +370,9 @@ def main() -> None:
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True, help="new directory for probe artifacts")
     parser.add_argument("--reuse-dataset", type=Path, help="reuse a trusted dataset.pkl produced by this probe")
+    parser.add_argument(
+        "--summarize-rollouts-only", action="store_true", help="report saved pairs without inference or fitting"
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
@@ -388,6 +420,8 @@ def main() -> None:
         options.rollout_pairs_per_game >= 0 and 0 < options.rollout_sample_rate <= 1 and options.rollout_max_plies >= 1
     ):
         parser.error("rollout pairs must be nonnegative, sample rate in (0, 1], and max plies positive")
+    if options.summarize_rollouts_only and (options.reuse_dataset is None or options.anchor_unchanged):
+        parser.error("--summarize-rollouts-only requires --reuse-dataset and does not fit an anchored student")
     if options.rollout_pairs_per_game and (options.reuse_dataset is not None or options.anchor_unchanged):
         parser.error(
             "paired rollouts collect fresh positions and cannot be combined with --reuse-dataset or --anchor-unchanged"

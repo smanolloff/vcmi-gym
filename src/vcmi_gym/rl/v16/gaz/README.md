@@ -121,6 +121,8 @@ Set `--rollout-pairs-per-game 6 --rollout-sample-rate 0.5 --rollout-max-plies 20
 
 This mode requires fresh games, because an existing dataset does not contain restorable battle states. It saves `rollout_pairs.json` (individual scores, cutoff flags, and indices into the saved `dataset.pkl`) and `metrics.json` (summary for fully completed pairs). The efficiency delta is `search − greedy` from the root player's perspective. Pairs with either branch capped are reported but omitted from the efficiency summary. The results describe these greedy continuations, not the value of the moves under optimal play.
 
+Use `--summarize-rollouts-only --reuse-dataset path/to/dataset.pkl` with the original config and checkpoint and a new output directory to re-report existing paired data without loading a model or starting workers. The report includes a whole-battle bootstrap interval for the overall pair-weighted mean and split-specific results at fixed thresholds for `target probability(search) − target probability(greedy)`. The held-out threshold results are exploratory; don't choose a threshold using those same holdout battles and treat the result as independent validation.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.
