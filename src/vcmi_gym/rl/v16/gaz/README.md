@@ -96,6 +96,21 @@ Add `--target-diagnostics` to a training run to report `selfplay.target_diagnost
 
 The counts are always present; rates and means are omitted when their denominator is zero. Gumbel noise can intentionally make the played move differ from the target's argmax, so a mismatch does not by itself indicate a bug. For comparison, repeat with `--gumbel-scale 0`, which removes exploration noise but can change the positions visited. These metrics describe the teacher's targets, not how well the learner fits them.
 
+## Compare soft and hard distillation targets
+
+The one-shot probe collects deterministic search targets with a frozen checkpoint, splits by whole battle, and fits two policy-only students with identical initial weights and minibatches. The hard arm uses the search-selected action; the soft arm uses the GAZ policy target. Neither arm uses value loss or generates more games while fitting. Forced moves are excluded from both fitting and scoring.
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.distill_probe \
+  --config data/v15/pdpspars-202610132318-config.json \
+  --weights data/v16/dyqiqcxe-20261207/latest.pt \
+  --output-dir data/v16/distill-dec07 --device cuda \
+  --games 24 --holdout-games 6 --workers 16 \
+  --simulations 32 --root-actions 8 --depth 32 --updates 200
+```
+
+The output directory must be new. It receives `dataset.pkl`, `soft.pt`, `hard.pt`, and `metrics.json`. In the metrics, `changed_agreement` counts matches with the search action when it differed from the original greedy action; `unchanged_agreement` checks agreement on the other multi-action positions. Both are measured on held-out battles. To refit without doing search again, pass `--reuse-dataset` with the original `dataset.pkl`, keep the same teacher weights and model config, and use a new output directory. Only reuse pickle files you generated yourself. Evaluate the saved students with `gaz.evaluate --mode greedy` to measure playing strength.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.

@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from multiprocessing.process import BaseProcess
 from time import perf_counter
 from typing import TYPE_CHECKING, cast
@@ -35,6 +35,14 @@ type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float], Targ
 
 
 @dataclass(frozen=True)
+class SearchMoves:
+    """Slots in the observation's legal action order, not action IDs."""
+
+    greedy: int
+    played: int
+
+
+@dataclass(frozen=True)
 class Sample:
     """One training target for the acting player in a completed self-play game."""
 
@@ -42,6 +50,7 @@ class Sample:
     player: int
     policy: NDArray[np.float32] | NDArray[np.float64]
     value: float
+    search_moves: SearchMoves | None = None
 
 
 @dataclass
@@ -74,10 +83,9 @@ class TargetStats:
         if policy.size == 1:
             return
         self.positions += 1
-        greedy = found.greedy_slot
-        if found.action == found.action_ids.item(greedy):
+        greedy, played = found.greedy_slot, found.played_slot
+        if greedy == played:
             return
-        played = int(np.flatnonzero(np.equal(found.action_ids, found.action)).item())
         self.changed += 1
         self.target_top_is_played_on_changed += int(np.argmax(policy)) == played
         self.played_probability_sum += float(cast(np.float32, policy[played]))
@@ -186,8 +194,8 @@ def run_batches[Checkpoint](
     with conn:
         while True:
             try:
-                config, mode, profile, target_diagnostics, game_index = cast(
-                    tuple[SearchConfig, str, bool, bool, int | None], conn.recv()
+                config, mode, profile, target_diagnostics, record_moves, game_index = cast(
+                    tuple[SearchConfig, str, bool, bool, bool, int | None], conn.recv()
                 )
             except EOFError:
                 break
@@ -207,6 +215,7 @@ def run_batches[Checkpoint](
                 else:
                     candidate_side = decision.perspective if native_opponent else game_index % 2
                 trajectory: list[_Position] = []
+                moves: list[SearchMoves] | None = [] if record_moves else None
                 ply = 0
                 while True:
                     winner, cutoff = result(decision, ply)
@@ -234,6 +243,8 @@ def run_batches[Checkpoint](
                             policy = found.action_weights.astype(np.float32)
                             if targets is not None:
                                 targets.record(found, policy)
+                            if moves is not None:
+                                moves.append(SearchMoves(found.greedy_slot, found.played_slot))
                             trajectory.append((obs, player, policy))
                     elif action_ids.size == 1:
                         action = action_ids.item(0)
@@ -254,7 +265,12 @@ def run_batches[Checkpoint](
                 if mode == "selfplay":
                     stats.wins += winner == 0
                     stats.losses += winner == 1
-                    conn.send(("game", label_game(trajectory, score)))
+                    samples = label_game(trajectory, score)
+                    if moves is not None:
+                        samples = [
+                            replace(sample, search_moves=move) for sample, move in zip(samples, moves, strict=True)
+                        ]
+                    conn.send(("game", samples))
                 else:
                     stats.wins += winner == candidate_side
                     stats.losses += winner != -1 and winner != candidate_side
@@ -333,6 +349,7 @@ def collect_games(
     progress_interval: float = 10.0,
     profile: bool = False,
     target_diagnostics: bool = False,
+    record_moves: bool = False,
 ) -> dict[str, object]:
     """Run one batch, leaving the workers idle after their final summaries."""
     kinds = {
@@ -341,7 +358,7 @@ def collect_games(
         "search": ("policy_value", "baseline"),
     }[mode]
     assert 1 <= len(actors) <= games, (len(actors), games)
-    assert not target_diagnostics or mode == "selfplay", mode
+    assert not (target_diagnostics or record_moves) or mode == "selfplay", mode
     pending = iter(range(games))
     # Arena modes use identical worker/side assignments for comparability.
     assignments = {
@@ -354,7 +371,7 @@ def collect_games(
             on_game(samples)
 
     for conn, assigned in assignments.items():
-        conn.send((config, mode, profile, target_diagnostics, next(assigned)))
+        conn.send((config, mode, profile, target_diagnostics, record_moves, next(assigned)))
     summaries, inference = serve_inference(
         actors,
         predict,

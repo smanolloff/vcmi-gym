@@ -116,6 +116,7 @@ class TreeResult:
     root_visits: NDArray[np.int64]
     depth_reached: int
     greedy_slot: int
+    played_slot: int
 
 
 def player_value(side0_value: float, player: int) -> float:
@@ -367,7 +368,7 @@ def tree_search[DecisionT: Decision, Checkpoint](
     assert ids.size, "Playable decision has no legal actions"
     assert min(config.simulations, config.max_considered_actions, config.max_depth) > 0, config
     if ids.size == 1:
-        return TreeResult(ids.item(0), ids.copy(), np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.int64), 0, 0)
+        return TreeResult(ids.item(0), ids.copy(), np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.int64), 0, 0, 0)
 
     assert evaluate is not None, "Search with multiple legal actions requires a policy and value evaluator"
     if config.gumbel_scale:
@@ -421,5 +422,11 @@ def tree_search[DecisionT: Decision, Checkpoint](
     assert_restored(restored_root, root)
     weights = softmax(improved_logits(root, config))
     return TreeResult(
-        root.action_ids.item(winner), root.action_ids, weights, root.visits, depth_reached, int(np.argmax(root.logits))
+        root.action_ids.item(winner),
+        root.action_ids,
+        weights,
+        root.visits,
+        depth_reached,
+        int(np.argmax(root.logits)),
+        winner,
     )
