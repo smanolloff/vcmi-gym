@@ -7,9 +7,10 @@ import hashlib
 import json
 import pickle
 import sys
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from math import isfinite
+from functools import partial
+from math import isfinite, log
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -74,6 +75,7 @@ def fit_policy(
     batch_size: int,
     learning_rate: float,
     seed: int,
+    on_update: Callable[[int], None] | None = None,
 ) -> None:
     """Run policy-only updates, using the same minibatch RNG in both arms."""
     assert samples, "No multi-action training positions"
@@ -82,7 +84,7 @@ def fit_policy(
     optimizer: torch.optim.Optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
     weights = [target_weights(sample, hard=hard) for sample in samples]
     model.train()
-    for _ in range(updates):
+    for step in range(1, updates + 1):
         indices = list(
             cast(Iterable[np.intp], rng.choice(len(samples), size=min(batch_size, len(samples)), replace=False))
         )
@@ -94,27 +96,56 @@ def fit_policy(
         torch.autograd.backward(policy_loss(logits.float(), graph_index, target, graph_count))
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()  # pyright: ignore[reportUnknownMemberType]
+        if on_update is not None:
+            on_update(step)
     model.eval()
 
 
-def score_policy(inference: GNNInference, samples: list[Sample], *, batch_size: int) -> dict[str, int | float]:
-    """Score held-out argmax agreement separately on changed and unchanged moves."""
-    counts = {"changed": 0, "unchanged": 0}
-    matches = {"changed": 0, "unchanged": 0}
+def policy_rows(inference: GNNInference, samples: list[Sample], *, batch_size: int) -> list[NDArray[np.float32]]:
+    """Predict legal-action logits in sample order."""
+    rows: list[NDArray[np.float32]] = []
     for offset in range(0, len(samples), batch_size):
         batch = samples[offset : offset + batch_size]
-        rows = cast(list[NDArray[np.float32]], inference("policy", [s.observation for s in batch]))
-        for sample, logits in zip(batch, rows, strict=True):
-            moves = search_moves(sample)
-            group = "changed" if moves.greedy != moves.played else "unchanged"
-            counts[group] += 1
-            matches[group] += int(np.argmax(logits)) == moves.played
+        rows.extend(cast(list[NDArray[np.float32]], inference("policy", [s.observation for s in batch])))
+    return rows
+
+
+def policy_kl(reference: NDArray[np.float32], student: NDArray[np.float32]) -> float:
+    """Compute KL(warm start || student) over one state's legal actions."""
+    assert reference.shape == student.shape, (reference.shape, student.shape)
+    ref, pred = reference.astype(np.float64), student.astype(np.float64)
+    ref -= float(ref.max())
+    pred -= float(pred.max())
+    ref_probs = np.empty_like(ref)
+    pred_probs = np.empty_like(pred)
+    np.exp(ref, out=ref_probs)
+    np.exp(pred, out=pred_probs)
+    ref_sum = float(ref_probs.sum())
+    log_ratio = ref - pred + (log(float(pred_probs.sum())) - log(ref_sum))
+    return float((ref_probs * log_ratio).sum()) / ref_sum
+
+
+def score_policy(
+    samples: list[Sample], rows: list[NDArray[np.float32]], reference: list[NDArray[np.float32]]
+) -> dict[str, int | float]:
+    """Score agreement and policy drift separately on changed and unchanged moves."""
+    counts = {"changed": 0, "unchanged": 0}
+    matches = dict.fromkeys(counts, 0)
+    kl_sums = dict.fromkeys(counts, 0.0)
+    for sample, logits, ref in zip(samples, rows, reference, strict=True):
+        moves = search_moves(sample)
+        group = "changed" if moves.greedy != moves.played else "unchanged"
+        counts[group] += 1
+        matches[group] += int(np.argmax(logits)) == moves.played
+        if logits is not ref:
+            kl_sums[group] += policy_kl(ref, logits)
     metrics: dict[str, int | float] = {}
     for group, count in counts.items():
         metrics[f"{group}_positions"] = count
         metrics[f"{group}_matches"] = matches[group]
         if count:
             metrics[f"{group}_agreement"] = matches[group] / count
+            metrics[f"{group}_mean_kl_from_warm_start"] = kl_sums[group] / count
     return metrics
 
 
@@ -135,6 +166,7 @@ class Options(Protocol):
     root_actions: int
     depth: int
     updates: int
+    measure_at: list[int]
     train_batch: int
     learning_rate: float
 
@@ -181,11 +213,37 @@ def run_probe(options: Options) -> None:
     holdout = [sample for battle in data.holdout for sample in battle if sample.policy.size > 1]
     assert train and holdout, (len(train), len(holdout))
     metrics.update(train_battles=len(data.train), holdout_battles=len(data.holdout), train_positions=len(train))
-    metrics["warm_start"] = score_policy(GNNInference(teacher, options.device), holdout, batch_size=options.train_batch)
-    del teacher
+    splits = {"train": train, "holdout": holdout}
+    inference = GNNInference(teacher, options.device)
+    reference = {
+        name: policy_rows(inference, samples, batch_size=options.train_batch) for name, samples in splits.items()
+    }
+    warm_start = {name: score_policy(samples, reference[name], reference[name]) for name, samples in splits.items()}
+    metrics.update(warm_start=warm_start["holdout"], learning_rate=options.learning_rate, updates=options.updates)
+    del inference, teacher
+
+    measure_at = {*options.measure_at, options.updates}
+    curves: dict[str, dict[int, dict[str, dict[str, int | float]]]] = {}
+
+    def measure(arm: str, student: GNNModel, step: int) -> None:
+        if step not in measure_at:
+            return
+        student.eval()
+        predictor = GNNInference(student, options.device)
+        curves[arm][step] = {
+            name: score_policy(
+                samples, policy_rows(predictor, samples, batch_size=options.train_batch), reference[name]
+            )
+            for name, samples in splits.items()
+        }
+        if step != options.updates:
+            atomic_save(student.state_dict(), options.output_dir / f"{arm}-u{step}.pt")
+        student.train()
+
     for arm, hard in (("soft", False), ("hard", True)):
         print(f"Fitting {arm} targets: {options.updates} updates", file=sys.stderr, flush=True)
         student = load_model(model_config, ignored_edges, options.device, options.weights)
+        curves[arm] = {0: warm_start}
         fit_policy(
             student,
             train,
@@ -195,11 +253,13 @@ def run_probe(options: Options) -> None:
             batch_size=options.train_batch,
             learning_rate=options.learning_rate,
             seed=options.seed,
+            on_update=partial(measure, arm, student),
         )
-        metrics[arm] = score_policy(GNNInference(student, options.device), holdout, batch_size=options.train_batch)
+        metrics[arm] = curves[arm][options.updates]["holdout"]
         atomic_save(student.state_dict(), options.output_dir / f"{arm}.pt")
         del student
 
+    metrics["learning_curves"] = curves
     result = json.dumps(metrics, sort_keys=True)
     (options.output_dir / "metrics.json").write_text(result + "\n")
     print(result, flush=True)
@@ -222,6 +282,7 @@ def main() -> None:
     parser.add_argument("--root-actions", type=int, default=8)
     parser.add_argument("--depth", type=int, default=32)
     parser.add_argument("--updates", type=int, default=200)
+    parser.add_argument("--measure-at", type=int, nargs="+", default=[], help="extra update steps to score and save")
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     options = cast(Options, cast(object, parser.parse_args()))
@@ -234,6 +295,8 @@ def main() -> None:
         < 1
     ):
         parser.error("seed and search and update counts must be positive")
+    if any(not 1 <= step <= options.updates for step in options.measure_at):
+        parser.error("--measure-at steps must be between 1 and --updates; step 0 is recorded automatically")
     if options.env_index < 0 or not (isfinite(options.learning_rate) and options.learning_rate > 0):
         parser.error("env-index must be nonnegative and learning-rate must be finite and positive")
     run_probe(options)

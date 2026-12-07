@@ -111,6 +111,8 @@ python -m vcmi_gym.rl.v16.gaz.distill_probe \
 
 The output directory must be new. It receives `dataset.pkl`, `soft.pt`, `hard.pt`, and `metrics.json`. In the metrics, `changed_agreement` counts matches with the search action when it differed from the original greedy action; `unchanged_agreement` checks agreement on the other multi-action positions. Both are measured on held-out battles. To refit without doing search again, pass `--reuse-dataset` with the original `dataset.pkl`, keep the same teacher weights and model config, and use a new output directory. Only reuse pickle files you generated yourself. Evaluate the saved students with `gaz.evaluate --mode greedy` to measure playing strength.
 
+For a learning curve, use `--updates 25 --measure-at 1 5`. `metrics.json` contains `learning_curves` for both arms on both splits, at step 0, the requested steps, and the final step. Each point reports search-action agreement and mean `KL(warm start || student)` separately where search changed or kept the original greedy action. Intermediate student checkpoints are saved as `soft-u1.pt`, `hard-u1.pt`, and so on; `soft.pt` and `hard.pt` are the final students.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.

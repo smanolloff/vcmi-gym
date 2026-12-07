@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from math import log
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock, patch
 
@@ -11,8 +12,7 @@ import torch
 
 from . import distill_probe
 from .actors import Sample, SearchMoves
-from .distill_probe import fit_policy, score_policy, split_battles, target_weights
-from .inference import GNNInference
+from .distill_probe import fit_policy, policy_kl, score_policy, split_battles, target_weights
 
 if TYPE_CHECKING:
     from ..gnn_model import GNNModel, Observation
@@ -49,6 +49,7 @@ class DistillProbeTest(unittest.TestCase):
                 model = torch.nn.Module()
                 logits = torch.nn.Parameter(torch.zeros(2))
                 model.register_parameter("logits", logits)
+                on_update = Mock()
                 with (
                     patch.object(
                         model,
@@ -67,12 +68,24 @@ class DistillProbeTest(unittest.TestCase):
                         batch_size=1,
                         learning_rate=0.01,
                         seed=1,
+                        on_update=on_update,
                     )
+                on_update.assert_called_once_with(1)
                 self.assertEqual(int(logits.detach().argmax()), int(hard))
 
     def test_scores_changed_and_unchanged_separately(self) -> None:
         """Report agreement only within each group, including group size."""
-        inference = Mock(return_value=[np.array([0.0, 1.0], dtype=np.float32)] * 2)
-        scores = score_policy(cast(GNNInference, inference), [sample(0, 1), sample(0, 0)], batch_size=2)
+        student = np.array([0.0, 1.0], dtype=np.float32)
+        teacher = np.array([1.0, 0.0], dtype=np.float32)
+        scores = score_policy([sample(0, 1), sample(0, 0)], [student] * 2, [teacher, student])
         self.assertEqual((scores["changed_positions"], scores["changed_agreement"]), (1, 1.0))
         self.assertEqual((scores["unchanged_positions"], scores["unchanged_agreement"]), (1, 0.0))
+        self.assertGreater(scores["changed_mean_kl_from_warm_start"], 0)
+        self.assertEqual(scores["unchanged_mean_kl_from_warm_start"], 0)
+
+    def test_policy_kl_uses_warm_start_as_reference(self) -> None:
+        """Use the warm-start probabilities to weight the log ratios."""
+        teacher = np.log(np.array([0.75, 0.25], dtype=np.float32))
+        student = np.log(np.array([0.5, 0.5], dtype=np.float32))
+        self.assertAlmostEqual(policy_kl(teacher, student), 0.75 * log(1.5) + 0.25 * log(0.5))
+        self.assertAlmostEqual(policy_kl(teacher, teacher + np.float32(2.0)), 0.0)
