@@ -8,7 +8,7 @@ import json
 import pickle
 import sys
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from math import isfinite, log
 from pathlib import Path
@@ -22,6 +22,7 @@ from .actors import Sample, SearchMoves, collect_games, game_workers
 from .inference import GNNInference, graph_batch
 from .learning import policy_loss
 from .model import load_config, load_model
+from .rollouts import RolloutConfig, RolloutPair, summarize_rollouts
 from .train import atomic_save
 from .tree import SearchConfig
 
@@ -181,8 +182,48 @@ class Options(Protocol):
     updates: int
     measure_at: list[int]
     anchor_unchanged: bool
+    rollout_pairs_per_game: int
+    rollout_sample_rate: float
+    rollout_max_plies: int
     train_batch: int
     learning_rate: float
+
+
+def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, object]) -> None:
+    """Export paired results with indices into the saved dataset splits."""
+    pairs: list[RolloutPair] = []
+    rows: list[dict[str, object]] = []
+    sampled_battles = 0
+    for split, battles in (("train", data.train), ("holdout", data.holdout)):
+        for battle_index, battle in enumerate(battles):
+            previous_pairs = len(pairs)
+            for ply, sample in enumerate(battle):
+                if (pair := sample.rollout_pair) is not None:
+                    moves = search_moves(sample)
+                    ids = cast(NDArray[np.int64], sample.observation["active_action_ids"])
+                    pairs.append(pair)
+                    rows.append(
+                        {
+                            "split": split,
+                            "battle_index": battle_index,
+                            "ply": ply,
+                            "player": sample.player,
+                            "greedy_action": int(ids.item(moves.greedy)),
+                            "search_action": int(ids.item(moves.played)),
+                            **asdict(pair),
+                        }
+                    )
+            sampled_battles += len(pairs) > previous_pairs
+    metrics["paired_rollouts"] = summarize_rollouts(pairs) | {"sampled_battles": sampled_battles}
+    (output_dir / "rollout_pairs.json").write_text(json.dumps(rows, sort_keys=True) + "\n")
+    save_metrics(output_dir, metrics)
+
+
+def save_metrics(output_dir: Path, metrics: dict[str, object]) -> None:
+    """Persist and print the probe's JSON summary."""
+    result = json.dumps(metrics, sort_keys=True)
+    (output_dir / "metrics.json").write_text(result + "\n")
+    print(result, flush=True)
 
 
 def run_probe(options: Options) -> None:
@@ -207,6 +248,13 @@ def run_probe(options: Options) -> None:
             print(f"Collected {len(battles)}/{options.games} battles", file=sys.stderr, flush=True)
 
         search = SearchConfig(options.simulations, options.root_actions, options.depth, gumbel_scale=0.0)
+        rollouts = (
+            RolloutConfig(
+                options.rollout_pairs_per_game, options.rollout_sample_rate, options.rollout_max_plies, options.seed
+            )
+            if options.rollout_pairs_per_game
+            else None
+        )
         with game_workers(dict(env_kwargs, seed=options.seed), workers=options.workers, max_moves=0) as actors:
             metrics["selfplay"] = collect_games(
                 actors,
@@ -218,10 +266,15 @@ def run_probe(options: Options) -> None:
                 record_moves=True,
                 target_diagnostics=True,
                 on_game=record,
+                rollouts=rollouts,
             )
         data = split_battles(battles, teacher_sha256, holdout_games=options.holdout_games, seed=options.seed)
         with (options.output_dir / "dataset.pkl").open("xb") as destination:
             pickle.dump((data.teacher_sha256, data.train, data.holdout), destination, protocol=pickle.HIGHEST_PROTOCOL)
+        if rollouts is not None:
+            metrics["rollout_config"] = asdict(rollouts)
+            save_rollout_report(data, options.output_dir, metrics)
+            return
 
     train = [sample for battle in data.train for sample in battle if sample.policy.size > 1]
     holdout = [sample for battle in data.holdout for sample in battle if sample.policy.size > 1]
@@ -278,9 +331,7 @@ def run_probe(options: Options) -> None:
         del student
 
     metrics["learning_curves"] = curves
-    result = json.dumps(metrics, sort_keys=True)
-    (options.output_dir / "metrics.json").write_text(result + "\n")
-    print(result, flush=True)
+    save_metrics(options.output_dir, metrics)
 
 
 def main() -> None:
@@ -304,6 +355,21 @@ def main() -> None:
     parser.add_argument(
         "--anchor-unchanged", action="store_true", help="add a soft arm that matches the warm start on unchanged moves"
     )
+    parser.add_argument(
+        "--rollout-pairs-per-game",
+        type=int,
+        default=0,
+        help="collect up to this many paired continuations per game and skip fitting",
+    )
+    parser.add_argument(
+        "--rollout-sample-rate",
+        type=float,
+        default=0.5,
+        help="sample this fraction of eligible overrides before the per-game cap",
+    )
+    parser.add_argument(
+        "--rollout-max-plies", type=int, default=200, help="per-branch cap, including the forced root move"
+    )
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     options = cast(Options, cast(object, parser.parse_args()))
@@ -318,6 +384,14 @@ def main() -> None:
         parser.error("seed and search and update counts must be positive")
     if any(not 1 <= step <= options.updates for step in options.measure_at):
         parser.error("--measure-at steps must be between 1 and --updates; step 0 is recorded automatically")
+    if not (
+        options.rollout_pairs_per_game >= 0 and 0 < options.rollout_sample_rate <= 1 and options.rollout_max_plies >= 1
+    ):
+        parser.error("rollout pairs must be nonnegative, sample rate in (0, 1], and max plies positive")
+    if options.rollout_pairs_per_game and (options.reuse_dataset is not None or options.anchor_unchanged):
+        parser.error(
+            "paired rollouts collect fresh positions and cannot be combined with --reuse-dataset or --anchor-unchanged"
+        )
     if options.env_index < 0 or not (isfinite(options.learning_rate) and options.learning_rate > 0):
         parser.error("env-index must be nonnegative and learning-rate must be finite and positive")
     run_probe(options)

@@ -115,6 +115,12 @@ For a learning curve, use `--updates 25 --measure-at 1 5`. `metrics.json` contai
 
 Add `--anchor-unchanged` to fit a third student, `anchored-soft.pt`, with the same initialization and batches. It uses the search soft target on overrides and the frozen warm-start policy distribution where search kept greedy. This replaces the target on those positions rather than adding a second loss. Compare its held-out override agreement and unchanged drift with `soft.pt` before running the greedy arena.
 
+### Check the outcome of search overrides
+
+Set `--rollout-pairs-per-game 6 --rollout-sample-rate 0.5 --rollout-max-plies 200` on `gaz.distill_probe` to collect paired rollouts instead of fitting students. On sampled positions where deterministic search overrides greedy, both branches start from the same checkpoint and use the same frozen greedy policy for both sides after the forced first move. The real game is rewound and then plays the normal search move. Sampling stops at the per-game cap, so the pairs are not a uniform sample of all overrides.
+
+This mode requires fresh games, because an existing dataset does not contain restorable battle states. It saves `rollout_pairs.json` (individual scores, cutoff flags, and indices into the saved `dataset.pkl`) and `metrics.json` (summary for fully completed pairs). The efficiency delta is `search − greedy` from the root player's perspective. Pairs with either branch capped are reported but omitted from the efficiency summary. The results describe these greedy continuations, not the value of the moves under optimal play.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.

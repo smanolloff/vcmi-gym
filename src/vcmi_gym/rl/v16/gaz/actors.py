@@ -16,6 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .inference import PipeEndpoint, Predict, serve_inference
+from .rollouts import compare_rollouts
 from .tree import LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from vcmi_gym.envs.v16.battle_session import BattleDecision
 
     from ..gnn_model import Observation
+    from .rollouts import RolloutConfig, RolloutPair
     from .tree import TreeResult, TreeSession
 
     class _GameSession[Checkpoint](TreeSession[BattleDecision, Checkpoint], Protocol):
@@ -51,6 +53,7 @@ class Sample:
     policy: NDArray[np.float32] | NDArray[np.float64]
     value: float
     search_moves: SearchMoves | None = None
+    rollout_pair: RolloutPair | None = None
 
 
 @dataclass
@@ -191,11 +194,32 @@ def run_batches[Checkpoint](
         winner, _ = result(decision, ply + depth)
         return None if winner is None else army_efficiency(start_values, army_values(decision))
 
+    def greedy_action(decision: BattleDecision, kind: str) -> int:
+        obs = decision.observation
+        ids = obs["active_action_ids"]
+        if ids.size == 1:
+            return ids.item(0)
+        (logits,) = cast(list[NDArray[np.float32]], request(kind, [obs]))
+        return ids.item(np.argmax(logits))
+
+    def rollout_greedy(decision: BattleDecision) -> int:
+        return greedy_action(decision, "policy")
+
+    def measure_override(greedy: int, action: int, player: int, max_plies: int) -> RolloutPair:
+        def finish(decision: BattleDecision, depth: int) -> tuple[float, bool] | None:
+            winner, cutoff = result(decision, ply + depth)
+            if winner is None and depth < max_plies:
+                return None
+            score = player_value(army_efficiency(start_values, army_values(decision)), player)
+            return score, cutoff or winner is None
+
+        return compare_rollouts(session, greedy, action, rollout_greedy, finish, max_plies=max_plies)
+
     with conn:
         while True:
             try:
-                config, mode, profile, target_diagnostics, record_moves, game_index = cast(
-                    tuple[SearchConfig, str, bool, bool, bool, int | None], conn.recv()
+                config, mode, profile, target_diagnostics, record_moves, rollouts, game_index = cast(
+                    tuple[SearchConfig, str, bool, bool, bool, RolloutConfig | None, int | None], conn.recv()
                 )
             except EOFError:
                 break
@@ -216,6 +240,8 @@ def run_batches[Checkpoint](
                     candidate_side = decision.perspective if native_opponent else game_index % 2
                 trajectory: list[_Position] = []
                 moves: list[SearchMoves] | None = [] if record_moves else None
+                pairs: dict[int, RolloutPair] = {}
+                rollout_rng = None if rollouts is None else np.random.default_rng([rollouts.seed, game_index])
                 ply = 0
                 while True:
                     winner, cutoff = result(decision, ply)
@@ -245,13 +271,20 @@ def run_batches[Checkpoint](
                                 targets.record(found, policy)
                             if moves is not None:
                                 moves.append(SearchMoves(found.greedy_slot, found.played_slot))
+                            if (
+                                rollouts is not None
+                                and rollout_rng is not None
+                                and found.greedy_slot != found.played_slot
+                                and len(pairs) < rollouts.pairs_per_game
+                                and rollout_rng.random() < rollouts.sample_rate
+                            ):
+                                pairs[ply] = measure_override(
+                                    found.action_ids.item(found.greedy_slot), action, player, rollouts.max_plies
+                                )
                             trajectory.append((obs, player, policy))
-                    elif action_ids.size == 1:
-                        action = action_ids.item(0)
                     else:
                         kind = "policy" if player == candidate_side else "baseline"
-                        (logits,) = cast(list[NDArray[np.float32]], request(kind, [obs]))
-                        action = action_ids.item(np.argmax(logits))
+                        action = greedy_action(decision, kind)
 
                     decision = session.step(session.decision.id, action)
                     ply += 1
@@ -270,6 +303,8 @@ def run_batches[Checkpoint](
                         samples = [
                             replace(sample, search_moves=move) for sample, move in zip(samples, moves, strict=True)
                         ]
+                    for index, pair in pairs.items():
+                        samples[index] = replace(samples[index], rollout_pair=pair)
                     conn.send(("game", samples))
                 else:
                     stats.wins += winner == candidate_side
@@ -350,6 +385,7 @@ def collect_games(
     profile: bool = False,
     target_diagnostics: bool = False,
     record_moves: bool = False,
+    rollouts: RolloutConfig | None = None,
 ) -> dict[str, object]:
     """Run one batch, leaving the workers idle after their final summaries."""
     kinds = {
@@ -358,7 +394,10 @@ def collect_games(
         "search": ("policy_value", "baseline"),
     }[mode]
     assert 1 <= len(actors) <= games, (len(actors), games)
-    assert not (target_diagnostics or record_moves) or mode == "selfplay", mode
+    assert not (target_diagnostics or record_moves or rollouts is not None) or mode == "selfplay", mode
+    if rollouts is not None:
+        assert config.gumbel_scale == 0 and record_moves and on_game is not None, (config, record_moves)
+        kinds = (*kinds, "policy")
     pending = iter(range(games))
     # Arena modes use identical worker/side assignments for comparability.
     assignments = {
@@ -371,7 +410,7 @@ def collect_games(
             on_game(samples)
 
     for conn, assigned in assignments.items():
-        conn.send((config, mode, profile, target_diagnostics, record_moves, next(assigned)))
+        conn.send((config, mode, profile, target_diagnostics, record_moves, rollouts, next(assigned)))
     summaries, inference = serve_inference(
         actors,
         predict,

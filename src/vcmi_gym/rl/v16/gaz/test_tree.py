@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .actors import TargetStats, army_efficiency, label_game, summarize_targets
+from .rollouts import Branch, RolloutPair, compare_rollouts, summarize_rollouts
 from .test_gaz import FixedNoise
 from .train import LearningRateSchedule, scheduled_learning_rate
 from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
@@ -87,6 +88,36 @@ def evaluate(obs: Observation) -> tuple[NDArray[np.float64], float]:
 
 class TreeTest(unittest.TestCase):
     """Check tree search statistics and checkpoint branching."""
+
+    def test_paired_rollouts_share_the_root_and_leave_real_play_untouched(self) -> None:
+        """Compare a cutoff with a full continuation, then commit a real move."""
+        battle = Session(
+            {
+                "root": (0, {51: "left", 33: "right"}),
+                "left": (1, {7: "deeper"}),
+                "deeper": (0, {7: "-0.1"}),
+                "right": (1, {7: "0.2"}),
+                "0.2": (None, {}),
+                "-0.1": (None, {}),
+            }
+        )
+
+        def finish(decision: _Decision, depth: int) -> tuple[float, bool] | None:
+            if decision.score is not None:
+                return decision.score, False
+            return (-0.3, True) if depth == 2 else None
+
+        pair = compare_rollouts(battle, 51, 33, lambda _: 7, finish, max_plies=2)
+        self.assertEqual(pair, RolloutPair(Branch(-0.3, True, 2), Branch(0.2, False, 2)))
+        self.assertEqual(battle.actions, [51, 7, 33, 7])
+        self.assertFalse(battle.active)
+        self.assertEqual(battle.position, "root")
+        _ = battle.step(battle.decision.id, 33)
+        self.assertEqual(battle.position, "right")
+        summary = summarize_rollouts([pair, RolloutPair(Branch(-0.1, False, 3), Branch(0.2, False, 2))])
+        self.assertEqual(summary["complete_pairs"], 1)
+        self.assertEqual(summary["greedy_cutoffs"], 1)
+        self.assertAlmostEqual(summary["mean_search_minus_greedy"], 0.3)
 
     def test_search_expands_each_edge_once_and_restores_root(self) -> None:
         """Jump to saved inner positions rather than replaying their root moves."""

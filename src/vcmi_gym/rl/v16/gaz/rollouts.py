@@ -1,0 +1,105 @@
+"""Paired counterfactual continuations from a checkpointed search root."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .tree import Decision, TreeSession
+
+
+@dataclass(frozen=True)
+class RolloutConfig:
+    """Sampling and cost limits for paired continuations."""
+
+    pairs_per_game: int
+    sample_rate: float
+    max_plies: int
+    seed: int
+
+
+@dataclass(frozen=True)
+class Branch:
+    """Result from the root actor's perspective after one forced move and greedy play."""
+
+    efficiency: float
+    cutoff: bool
+    plies: int
+
+
+@dataclass(frozen=True)
+class RolloutPair:
+    """Greedy and search continuations from the exact same root state."""
+
+    greedy: Branch
+    search: Branch
+
+
+def compare_rollouts[DecisionT: Decision, Checkpoint](
+    session: TreeSession[DecisionT, Checkpoint],
+    greedy: int,
+    search: int,
+    choose: Callable[[DecisionT], int],
+    finish: Callable[[DecisionT, int], tuple[float, bool] | None],
+    *,
+    max_plies: int,
+) -> RolloutPair:
+    """Force each root action, play greedily, then restore the real battle."""
+    assert greedy != search and max_plies >= 1, (greedy, search, max_plies)
+    root = session.decision
+    checkpoint = session.checkpoint()
+
+    def play(action: int) -> Branch:
+        for depth in range(1, max_plies + 1):
+            decision = session.step(session.decision.id, action)
+            result = finish(decision, depth)
+            if result is not None:
+                score, cutoff = result
+                return Branch(score, cutoff, depth)
+            assert depth < max_plies, (depth, max_plies)
+            action = choose(decision)
+        raise AssertionError(max_plies)
+
+    try:
+        greedy_result = play(greedy)
+        session.restore(checkpoint)
+        search_result = play(search)
+    finally:
+        restored = session.end_search(checkpoint)
+    assert restored.player == root.player, (restored.player, root.player)
+    root_ids = cast(NDArray[np.int64], root.observation["active_action_ids"])
+    restored_ids = cast(NDArray[np.int64], restored.observation["active_action_ids"])
+    assert np.array_equal(restored_ids, root_ids), root.id
+    return RolloutPair(greedy_result, search_result)
+
+
+def summarize_rollouts(pairs: list[RolloutPair]) -> dict[str, int | float]:
+    """Summarize paired efficiency deltas, excluding pairs with either branch capped."""
+    deltas = [
+        pair.search.efficiency - pair.greedy.efficiency
+        for pair in pairs
+        if not (pair.greedy.cutoff or pair.search.cutoff)
+    ]
+    summary: dict[str, int | float] = {
+        "pairs": len(pairs),
+        "complete_pairs": len(deltas),
+        "greedy_cutoffs": sum(pair.greedy.cutoff for pair in pairs),
+        "search_cutoffs": sum(pair.search.cutoff for pair in pairs),
+        "rollout_plies": sum(pair.greedy.plies + pair.search.plies for pair in pairs),
+    }
+    if deltas:
+        summary.update(
+            mean_search_minus_greedy=sum(deltas) / len(deltas),
+            search_better=sum(delta > 1e-9 for delta in deltas),
+            greedy_better=sum(delta < -1e-9 for delta in deltas),
+            ties=sum(abs(delta) <= 1e-9 for delta in deltas),
+            search_better_by_at_least_0_01=sum(delta >= 0.01 for delta in deltas),
+            greedy_better_by_at_least_0_01=sum(delta <= -0.01 for delta in deltas),
+        )
+    return summary

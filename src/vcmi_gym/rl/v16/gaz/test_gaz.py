@@ -198,10 +198,10 @@ class SchedulingTest(unittest.TestCase):
 
         def worker(pipe: PipeEndpoint, completed: list[int], *, slow: bool) -> None:
             with pipe:
-                _, _, _, diagnostics, record_moves, index = cast(
-                    tuple[SearchConfig, str, bool, bool, bool, int | None], pipe.recv()
+                _, _, _, diagnostics, record_moves, rollouts, index = cast(
+                    tuple[SearchConfig, str, bool, bool, bool, object, int | None], pipe.recv()
                 )
-                assert diagnostics and not record_moves
+                assert diagnostics and not record_moves and rollouts is None
                 if slow:
                     assert fast_drained.wait(timeout=5), "Fast worker never drained the queue"
                 while index is not None:
