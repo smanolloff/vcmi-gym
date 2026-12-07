@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import sys
 import unittest
+from dataclasses import asdict
 from multiprocessing import Pipe, current_process
 from threading import Event, Thread
 from typing import TYPE_CHECKING, cast
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .actors import TargetStats, collect_games
+from .actors import ActorStats, TargetStats, collect_games, run_batches
 from .inference import PipeEndpoint, serve_inference
+from .rollouts import RolloutConfig
 from .search import search
 from .tree import SearchConfig
 
@@ -19,6 +23,7 @@ if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
     from ..gnn_model import Observation
+    from .actors import _GameSession  # pyright: ignore[reportPrivateUsage]
 
 
 class FixedNoise:
@@ -189,6 +194,27 @@ class BatchingTest(unittest.TestCase):
 
 class SchedulingTest(unittest.TestCase):
     """Check that a fast worker can take work while a slower game is still in flight."""
+
+    def test_real_worker_accepts_rollout_batch_options(self) -> None:
+        """Exercise the worker's request unpacking without booting VCMI."""
+        send = Mock()
+        recv = Mock(
+            side_effect=[(SearchConfig(), "selfplay", False, False, True, RolloutConfig(1, 1, 10, 1), None), EOFError]
+        )
+        conn = MagicMock(send=send, recv=recv)
+        native_modules = {
+            "vcmi_gym.envs.v16.pyconnector": Mock(COMBAT_RESULTS={}, MAX_ROUNDS=100),
+            "vcmi_gym.envs.v16.vcmi_env": Mock(),
+        }
+        with patch.dict(sys.modules, native_modules):
+            run_batches(
+                cast(PipeEndpoint, conn),
+                cast("_GameSession[object]", Mock()),
+                np.random.default_rng(1),
+                0,
+                native_opponent=False,
+            )
+        send.assert_called_once_with(("done", (asdict(ActorStats()), {}, None)))
 
     def test_selfplay_dispatches_pending_games_to_the_first_available_worker(self) -> None:
         """A fast worker takes all three queued games before the slow one reports."""

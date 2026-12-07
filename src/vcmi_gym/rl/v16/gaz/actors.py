@@ -219,7 +219,7 @@ def run_batches[Checkpoint](
         while True:
             try:
                 config, mode, profile, target_diagnostics, record_moves, rollouts, game_index = cast(
-                    tuple[SearchConfig, str, bool, bool, bool, RolloutConfig | None, int | None], conn.recv()
+                    "tuple[SearchConfig, str, bool, bool, bool, RolloutConfig | None, int | None]", conn.recv()
                 )
             except EOFError:
                 break
