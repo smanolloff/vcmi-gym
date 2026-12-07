@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .actors import TargetStats, army_efficiency, label_game, summarize_targets
-from .rollouts import Branch, RolloutPair, compare_rollouts, summarize_rollouts
+from .rollouts import Branch, RolloutPair, TeacherBranch, compare_rollouts, summarize_rollouts, summarize_teacher
 from .test_gaz import FixedNoise
 from .train import LearningRateSchedule, scheduled_learning_rate
 from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
@@ -118,6 +118,28 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(summary["complete_pairs"], 1)
         self.assertEqual(summary["greedy_cutoffs"], 1)
         self.assertAlmostEqual(summary["mean_search_minus_greedy"], 0.3)
+
+    def test_teacher_rollout_only_plays_a_distinct_action(self) -> None:
+        """Reuse a matching branch and restore the root before a distinct third move."""
+        for teacher_action, expected in ((2, [1, 2]), (3, [1, 2, 3])):
+            with self.subTest(teacher_action=teacher_action):
+                battle = Session(
+                    {"root": (0, {1: "0", 2: "0.2", 3: "0.4"}), "0": (None, {}), "0.2": (None, {}), "0.4": (None, {})}
+                )
+
+                def finish(decision: _Decision, _depth: int) -> tuple[float, bool] | None:
+                    assert decision.score is not None
+                    return decision.score, False
+
+                pair = compare_rollouts(battle, 1, 2, lambda _: 0, finish, max_plies=1, teacher_action=teacher_action)
+                self.assertEqual(battle.actions, expected)
+                self.assertEqual(
+                    pair.teacher, TeacherBranch(teacher_action, Branch(0.2 if teacher_action == 2 else 0.4, False, 1))
+                )
+                self.assertFalse(battle.active)
+                self.assertEqual(battle.position, "root")
+                summary = summarize_teacher([[pair]], against_greedy=False)
+                self.assertEqual(summary["mean_teacher_minus_reference"], 0 if teacher_action == 2 else 0.2)
 
     def test_search_expands_each_edge_once_and_restores_root(self) -> None:
         """Jump to saved inner positions rather than replaying their root moves."""

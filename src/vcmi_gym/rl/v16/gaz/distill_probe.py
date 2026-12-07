@@ -22,7 +22,7 @@ from .actors import Sample, SearchMoves, collect_games, game_workers
 from .inference import GNNInference, graph_batch
 from .learning import policy_loss
 from .model import load_config, load_model
-from .rollouts import RolloutConfig, RolloutPair, battle_bootstrap, summarize_rollouts
+from .rollouts import RolloutConfig, RolloutPair, battle_bootstrap, summarize_rollouts, summarize_teacher
 from .train import atomic_save
 from .tree import SearchConfig
 
@@ -186,6 +186,7 @@ class Options(Protocol):
     rollout_pairs_per_game: int
     rollout_sample_rate: float
     rollout_max_plies: int
+    rollout_teacher_simulations: int
     train_batch: int
     learning_rate: float
 
@@ -196,6 +197,7 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
     rows: list[dict[str, object]] = []
     battle_pairs: list[list[RolloutPair]] = []
     margins: dict[str, list[tuple[float, RolloutPair]]] = {"train": [], "holdout": []}
+    teacher_choices = {"greedy_action": 0, "search_action": 0, "different_action": 0}
     for split, battles in (("train", data.train), ("holdout", data.holdout)):
         for battle_index, battle in enumerate(battles):
             current: list[RolloutPair] = []
@@ -207,14 +209,22 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
                     current.append(pair)
                     margin = float(sample.policy.item(moves.played)) - float(sample.policy.item(moves.greedy))
                     margins[split].append((margin, pair))
+                    greedy_action, search_action = int(ids.item(moves.greedy)), int(ids.item(moves.played))
+                    if (teacher := pair.teacher) is not None:
+                        if teacher.action == greedy_action:
+                            teacher_choices["greedy_action"] += 1
+                        elif teacher.action == search_action:
+                            teacher_choices["search_action"] += 1
+                        else:
+                            teacher_choices["different_action"] += 1
                     rows.append(
                         {
                             "split": split,
                             "battle_index": battle_index,
                             "ply": ply,
                             "player": sample.player,
-                            "greedy_action": int(ids.item(moves.greedy)),
-                            "search_action": int(ids.item(moves.played)),
+                            "greedy_action": greedy_action,
+                            "search_action": search_action,
                             "target_probability_margin": margin,
                             **asdict(pair),
                         }
@@ -224,6 +234,12 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
     metrics["paired_rollouts"] = (
         summarize_rollouts(pairs) | {"sampled_battles": len(battle_pairs)} | battle_bootstrap(battle_pairs)
     )
+    if any(teacher_choices.values()):
+        metrics["rollout_teacher"] = {
+            "action_choices": teacher_choices,
+            "versus_greedy": summarize_teacher(battle_pairs, against_greedy=True),
+            "versus_collection_search": summarize_teacher(battle_pairs, against_greedy=False),
+        }
     metrics["rollout_target_margin"] = {
         split: {
             "all": summarize_rollouts([pair for _, pair in entries]),
@@ -279,7 +295,11 @@ def run_probe(options: Options) -> None:
         search = SearchConfig(options.simulations, options.root_actions, options.depth, gumbel_scale=0.0)
         rollouts = (
             RolloutConfig(
-                options.rollout_pairs_per_game, options.rollout_sample_rate, options.rollout_max_plies, options.seed
+                options.rollout_pairs_per_game,
+                options.rollout_sample_rate,
+                options.rollout_max_plies,
+                options.seed,
+                teacher_simulations=options.rollout_teacher_simulations,
             )
             if options.rollout_pairs_per_game
             else None
@@ -402,6 +422,12 @@ def main() -> None:
     parser.add_argument(
         "--rollout-max-plies", type=int, default=200, help="per-branch cap, including the forced root move"
     )
+    parser.add_argument(
+        "--rollout-teacher-simulations",
+        type=int,
+        default=0,
+        help="also compare a higher-budget search action at the sampled rollout roots",
+    )
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     options = cast(Options, cast(object, parser.parse_args()))
@@ -420,6 +446,10 @@ def main() -> None:
         options.rollout_pairs_per_game >= 0 and 0 < options.rollout_sample_rate <= 1 and options.rollout_max_plies >= 1
     ):
         parser.error("rollout pairs must be nonnegative, sample rate in (0, 1], and max plies positive")
+    if options.rollout_teacher_simulations and (
+        not options.rollout_pairs_per_game or options.rollout_teacher_simulations <= options.simulations
+    ):
+        parser.error("--rollout-teacher-simulations requires paired collection and must exceed --simulations")
     if options.summarize_rollouts_only and (options.reuse_dataset is None or options.anchor_unchanged):
         parser.error("--summarize-rollouts-only requires --reuse-dataset and does not fit an anchored student")
     if options.rollout_pairs_per_game and (options.reuse_dataset is not None or options.anchor_unchanged):

@@ -205,7 +205,19 @@ def run_batches[Checkpoint](
     def rollout_greedy(decision: BattleDecision) -> int:
         return greedy_action(decision, "policy")
 
-    def measure_override(greedy: int, action: int, player: int, max_plies: int) -> RolloutPair:
+    def measure_override(greedy: int, action: int, player: int, options: RolloutConfig) -> RolloutPair:
+        max_plies = options.max_plies
+        teacher_action = None
+        if options.teacher_simulations:
+            teacher_action = tree_search(
+                session,
+                evaluate,
+                search_value,
+                None,
+                replace(config, simulations=options.teacher_simulations),
+                evaluate_batch=evaluate_batch,
+            ).action
+
         def finish(decision: BattleDecision, depth: int) -> tuple[float, bool] | None:
             winner, cutoff = result(decision, ply + depth)
             if winner is None and depth < max_plies:
@@ -213,7 +225,9 @@ def run_batches[Checkpoint](
             score = player_value(army_efficiency(start_values, army_values(decision)), player)
             return score, cutoff or winner is None
 
-        return compare_rollouts(session, greedy, action, rollout_greedy, finish, max_plies=max_plies)
+        return compare_rollouts(
+            session, greedy, action, rollout_greedy, finish, max_plies=max_plies, teacher_action=teacher_action
+        )
 
     with conn:
         while True:
@@ -279,7 +293,7 @@ def run_batches[Checkpoint](
                                 and rollout_rng.random() < rollouts.sample_rate
                             ):
                                 pairs[ply] = measure_override(
-                                    found.action_ids.item(found.greedy_slot), action, player, rollouts.max_plies
+                                    found.action_ids.item(found.greedy_slot), action, player, rollouts
                                 )
                             trajectory.append((obs, player, policy))
                     else:
