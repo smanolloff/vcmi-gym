@@ -56,12 +56,21 @@ def search_moves(sample: Sample) -> SearchMoves:
     return moves
 
 
-def target_weights(sample: Sample, *, hard: bool) -> NDArray[np.float32]:
-    """Use the stored soft target or a one-hot target for the played move."""
+def target_weights(
+    sample: Sample, *, hard: bool, anchor_logits: NDArray[np.float32] | None = None
+) -> NDArray[np.float32]:
+    """Use the frozen prior on unchanged moves if anchoring, else a search target."""
+    moves = search_moves(sample)
+    if anchor_logits is not None and moves.played == moves.greedy:
+        assert anchor_logits.shape == sample.policy.shape, (anchor_logits.shape, sample.policy.shape)
+        weights = np.empty_like(anchor_logits)
+        np.exp(anchor_logits - float(anchor_logits.max()), out=weights)
+        weights /= float(weights.sum())
+        return weights
     if not hard:
         return sample.policy.astype(np.float32, copy=False)
     weights = np.zeros(sample.policy.size, dtype=np.float32)
-    weights[search_moves(sample).played] = 1.0
+    weights[moves.played] = 1.0
     return weights
 
 
@@ -76,13 +85,17 @@ def fit_policy(
     learning_rate: float,
     seed: int,
     on_update: Callable[[int], None] | None = None,
+    anchor_logits: list[NDArray[np.float32]] | None = None,
 ) -> None:
-    """Run policy-only updates, using the same minibatch RNG in both arms."""
+    """Run policy-only updates with a minibatch RNG shared across arms."""
     assert samples, "No multi-action training positions"
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)  # pyright: ignore[reportUnknownMemberType]
     optimizer: torch.optim.Optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
-    weights = [target_weights(sample, hard=hard) for sample in samples]
+    anchors = [None] * len(samples) if anchor_logits is None else anchor_logits
+    weights = [
+        target_weights(sample, hard=hard, anchor_logits=ref) for sample, ref in zip(samples, anchors, strict=True)
+    ]
     model.train()
     for step in range(1, updates + 1):
         indices = list(
@@ -167,12 +180,13 @@ class Options(Protocol):
     depth: int
     updates: int
     measure_at: list[int]
+    anchor_unchanged: bool
     train_batch: int
     learning_rate: float
 
 
 def run_probe(options: Options) -> None:
-    """Collect once or reload a trusted split, fit both arms, and save results."""
+    """Collect once or reload a trusted split, fit students, and save results."""
     torch.set_num_threads(1)
     model_config, env_kwargs = load_config(options.config, options.env_index, None)
     ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
@@ -240,7 +254,10 @@ def run_probe(options: Options) -> None:
             atomic_save(student.state_dict(), options.output_dir / f"{arm}-u{step}.pt")
         student.train()
 
-    for arm, hard in (("soft", False), ("hard", True)):
+    arms: list[tuple[str, bool, list[NDArray[np.float32]] | None]] = [("soft", False, None), ("hard", True, None)]
+    if options.anchor_unchanged:
+        arms.append(("anchored-soft", False, reference["train"]))
+    for arm, hard, anchors in arms:
         print(f"Fitting {arm} targets: {options.updates} updates", file=sys.stderr, flush=True)
         student = load_model(model_config, ignored_edges, options.device, options.weights)
         curves[arm] = {0: warm_start}
@@ -254,6 +271,7 @@ def run_probe(options: Options) -> None:
             learning_rate=options.learning_rate,
             seed=options.seed,
             on_update=partial(measure, arm, student),
+            anchor_logits=anchors,
         )
         metrics[arm] = curves[arm][options.updates]["holdout"]
         atomic_save(student.state_dict(), options.output_dir / f"{arm}.pt")
@@ -283,6 +301,9 @@ def main() -> None:
     parser.add_argument("--depth", type=int, default=32)
     parser.add_argument("--updates", type=int, default=200)
     parser.add_argument("--measure-at", type=int, nargs="+", default=[], help="extra update steps to score and save")
+    parser.add_argument(
+        "--anchor-unchanged", action="store_true", help="add a soft arm that matches the warm start on unchanged moves"
+    )
     parser.add_argument("--train-batch", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     options = cast(Options, cast(object, parser.parse_args()))

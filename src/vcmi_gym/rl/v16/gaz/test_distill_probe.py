@@ -42,6 +42,13 @@ class DistillProbeTest(unittest.TestCase):
         np.testing.assert_array_equal(target_weights(position, hard=True), [0, 1])
         np.testing.assert_array_equal(target_weights(position, hard=False), [0.75, 0.25])
 
+    def test_anchor_only_replaces_targets_where_search_kept_greedy(self) -> None:
+        """Keep the search signal on overrides and the full warm-start distribution elsewhere."""
+        logits = np.array([0.0, log(3.0)], dtype=np.float32)
+        np.testing.assert_allclose(target_weights(sample(1, 1), hard=False, anchor_logits=logits), [0.25, 0.75])
+        np.testing.assert_array_equal(target_weights(sample(1, 0), hard=False, anchor_logits=logits), [0.75, 0.25])
+        np.testing.assert_array_equal(target_weights(sample(1, 0), hard=True, anchor_logits=logits), [1, 0])
+
     def test_policy_update_follows_the_selected_label(self) -> None:
         """The two losses must move identical starting logits in opposite directions."""
         for hard in (False, True):

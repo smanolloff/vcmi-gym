@@ -113,6 +113,8 @@ The output directory must be new. It receives `dataset.pkl`, `soft.pt`, `hard.pt
 
 For a learning curve, use `--updates 25 --measure-at 1 5`. `metrics.json` contains `learning_curves` for both arms on both splits, at step 0, the requested steps, and the final step. Each point reports search-action agreement and mean `KL(warm start || student)` separately where search changed or kept the original greedy action. Intermediate student checkpoints are saved as `soft-u1.pt`, `hard-u1.pt`, and so on; `soft.pt` and `hard.pt` are the final students.
 
+Add `--anchor-unchanged` to fit a third student, `anchored-soft.pt`, with the same initialization and batches. It uses the search soft target on overrides and the frozen warm-start policy distribution where search kept greedy. This replaces the target on those positions rather than adding a second loss. Compare its held-out override agreement and unchanged drift with `soft.pt` before running the greedy arena.
+
 ## Frozen-checkpoint benchmark
 
 This is a frozen-checkpoint, **one-ply** experiment against a fixed opponent, not a full Gumbel AlphaZero trainer. It compares greedy policy play, top-k value reranking, and Gumbel policy improvement over the same simulator-call budget. It evaluates each candidate once, batches the playable children, and rewinds before committing a real move. There is no sequential halving at this depth and no self-play or optimization loop.
