@@ -71,6 +71,7 @@ class _TrainingArgs(Protocol):
     batch_wait_ms: float
     progress_interval: float
     profile: bool
+    target_diagnostics: bool
     torch_threads: int
     eval_games: int
     eval_mode: str
@@ -304,6 +305,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                 config,
                 games=args.games,
                 profile=args.profile,
+                target_diagnostics=args.target_diagnostics,
                 on_game=record_game,
                 on_progress=selfplay_progress if interval else None,
                 progress_interval=interval,
@@ -382,16 +384,60 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
             start = perf_counter()
 
 
-def main() -> None:
-    """Parse and validate training options before starting self-play."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="v16 model and battle config JSON")
+def config_arguments(parser: argparse.ArgumentParser, path: Path) -> list[str]:
+    """Translate JSON training settings to arguments using the CLI's option definitions."""
+    try:
+        raw = cast(object, json.loads(path.read_text()))
+    except (OSError, ValueError) as exc:
+        parser.error(f"cannot load {path}: {exc}")
+    if not isinstance(raw, dict):
+        parser.error(f"{path}: expected a JSON object")
+    settings = cast(dict[str, object], raw).get("training", {})
+    if not isinstance(settings, dict):
+        parser.error(f"{path}: training must be a JSON object")
+    options = {action.dest: action for action in parser._actions if action.dest not in ("config", "help")}
+    result: list[str] = []
+    for name, value in cast(dict[str, object], settings).items():
+        action = options.get(name)
+        if action is None:
+            parser.error(f"{path}: unknown training option {name!r}")
+        flag = action.option_strings[0]
+        if value is None:
+            continue
+        if isinstance(action, argparse.BooleanOptionalAction):
+            if not isinstance(value, bool):
+                parser.error(f"{path}: training.{name} must be true or false")
+            result.append(flag if value else f"--no-{flag[2:]}")
+            continue
+        if action.type is int:
+            valid = type(value) is int
+        elif action.type is float:
+            valid = type(value) in (int, float)
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            parser.error(f"{path}: invalid JSON value for training.{name}: {value!r}")
+        result.append(f"{flag}={value}")
+    return result
+
+
+def parse_args(argv: list[str] | None = None) -> _TrainingArgs:
+    """Resolve CLI overrides on top of JSON training options and validate the result."""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--config", type=Path, required=True, help="GAZ training, model and environment JSON (or legacy v15 config)"
+    )
     parser.add_argument("--weights", type=Path, help="initial GNN state dict; omit for random initialization")
     parser.add_argument(
         "--resume", type=Path, help="trainer.pt with model, optimizer, and iteration (replay starts empty)"
     )
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--dry-run", action="store_true", help="run training without checkpoint writes, W&B, or S3")
+    parser.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="run training without checkpoint writes, W&B, or S3",
+    )
     parser.add_argument("--wandb", action=argparse.BooleanOptionalAction, default=False, help="log iterations to W&B")
     parser.add_argument("--wandb-project", default="vcmi-gym")
     parser.add_argument("--wandb-group", default="v16-gaz")
@@ -420,7 +466,10 @@ def main() -> None:
         help="evaluate the first wave of root candidates together (enabled by default)",
     )
     parser.add_argument(
-        "--root-only-checkpointing", action="store_true", help="save only the root and replay paths to expand the tree"
+        "--root-only-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="save only the root and replay paths to expand the tree",
     )
     parser.add_argument("--depth", type=int, default=8, help="maximum actions from the root per simulation")
     parser.add_argument("--gumbel-scale", type=float, default=1.0)
@@ -433,17 +482,36 @@ def main() -> None:
     )
     parser.add_argument("--lr-final", type=float, help="final learning rate for linear decay")
     parser.add_argument("--lr-decay-iterations", type=int, help="iterations from initial to final rate, inclusive")
-    parser.add_argument("--lr-reset", action="store_true", help="apply the specified rate or decay schedule on resume")
+    parser.add_argument(
+        "--lr-reset",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="apply the specified rate or decay schedule on resume",
+    )
     parser.add_argument("--inference-batch", type=int, default=64, help="maximum graphs per shared forward")
     parser.add_argument("--batch-wait-ms", type=float, default=1.0)
     parser.add_argument("--torch-threads", type=int, default=1)
     parser.add_argument(
         "--progress-interval", type=float, default=10.0, help="seconds between stderr updates; 0 disables them"
     )
-    parser.add_argument("--profile", action="store_true", help="include self-play timing breakdowns in iteration JSON")
+    parser.add_argument(
+        "--profile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="include self-play timing breakdowns in iteration JSON",
+    )
+    parser.add_argument(
+        "--target-diagnostics",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="report agreement between greedy moves, played search moves, and self-play policy targets",
+    )
     parser.add_argument("--eval-games", type=int, default=0, help="even battle count per arena mode against BattleAI")
     parser.add_argument(
-        "--persistent-eval-workers", action="store_true", help="start all arena pools up front and reuse them"
+        "--persistent-eval-workers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="start all arena pools up front and reuse them",
     )
     parser.add_argument(
         "--eval-mode",
@@ -460,7 +528,13 @@ def main() -> None:
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
     parser.add_argument("--seed", type=int, default=1)
-    args = cast(_TrainingArgs, cast(object, parser.parse_args()))
+    cli = sys.argv[1:] if argv is None else argv
+    config_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    config_parser.add_argument("--config", type=Path)
+    config_args, _ = config_parser.parse_known_args(cli)
+    config_path = cast(Path | None, config_args.config)
+    defaults = config_arguments(parser, config_path) if config_path is not None else []
+    args = cast(_TrainingArgs, cast(object, parser.parse_args([*defaults, *cli])))
     if args.iterations is not None and args.iterations < 1:
         parser.error("iterations must be positive when specified")
     positive = (
@@ -492,7 +566,12 @@ def main() -> None:
             parser.error("linear decay requires at least two iterations and 0 < lr-final <= learning-rate")
     if not all(isfinite(v) and v >= 0 for v in (args.progress_interval, args.s3_interval, args.eval_interval)):
         parser.error("progress-interval, s3-interval, and eval-interval must be finite and nonnegative")
-    train(args)
+    return args
+
+
+def main() -> None:
+    """Resolve training options and start self-play."""
+    train(parse_args())
 
 
 if __name__ == "__main__":

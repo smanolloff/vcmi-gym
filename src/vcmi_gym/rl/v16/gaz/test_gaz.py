@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from .actors import collect_games
+from .actors import TargetStats, collect_games
 from .inference import PipeEndpoint, serve_inference
 from .search import search
 from .tree import SearchConfig
@@ -198,7 +198,8 @@ class SchedulingTest(unittest.TestCase):
 
         def worker(pipe: PipeEndpoint, completed: list[int], *, slow: bool) -> None:
             with pipe:
-                _, _, _, index = cast(tuple[SearchConfig, str, bool, int | None], pipe.recv())
+                _, _, _, diagnostics, index = cast(tuple[SearchConfig, str, bool, bool, int | None], pipe.recv())
+                assert diagnostics
                 if slow:
                     assert fast_drained.wait(timeout=5), "Fast worker never drained the queue"
                 while index is not None:
@@ -206,7 +207,8 @@ class SchedulingTest(unittest.TestCase):
                     pipe.send(("game", ()))
                     index = cast(int | None, pipe.recv())
                 timings: dict[str, int | float] = {}
-                pipe.send(("done", ({"games": len(completed), "efficiency_sum": 0.0}, timings)))
+                targets = TargetStats(positions=2 * len(completed), changed=int(slow))
+                pipe.send(("done", ({"games": len(completed), "efficiency_sum": 0.0}, timings, targets)))
                 if not slow:
                     fast_drained.set()
 
@@ -221,13 +223,17 @@ class SchedulingTest(unittest.TestCase):
             slow.start()
             fast.start()
             actors: dict[PipeEndpoint, BaseProcess] = {slow_parent: current_process(), fast_parent: current_process()}
-            stats = collect_games(actors, predict, SearchConfig(), games=5, max_batch=1, batch_wait=0)
+            stats = collect_games(
+                actors, predict, SearchConfig(), games=5, max_batch=1, batch_wait=0, target_diagnostics=True
+            )
             slow.join(timeout=1)
             fast.join(timeout=1)
 
         self.assertEqual(slow_games, [0])
         self.assertEqual(fast_games, [1, 2, 3, 4])
         self.assertEqual(stats["games"], 5)
+        targets = cast(dict[str, int | float], stats["target_diagnostics"])
+        self.assertEqual((targets["multi_action_positions"], targets["changed_move_rate"]), (10, 0.1))
 
 
 if __name__ == "__main__":

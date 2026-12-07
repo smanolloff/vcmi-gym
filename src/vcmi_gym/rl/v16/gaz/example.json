@@ -1,0 +1,31 @@
+{
+  "training": {
+    "output_dir": "data/v16/gaz/example",
+    "games": 8,
+    "workers": 4,
+    "simulations": 16,
+    "root_actions": 8,
+    "depth": 8,
+    "eval_mode": "greedy"
+  },
+  "environment": {
+    "mapname": "gym/ml-mini.vmap",
+    "random_armies": true,
+    "random_obstacles": 1,
+    "random_terrain_chance": 100,
+    "ignored_edges": []
+  },
+  "model": {
+    "policy_head_hidden_channels": 128,
+    "value_head_hidden_channels": 128,
+    "gnn_num_layers": 3,
+    "gnn_hidden_channels": 128,
+    "gnn_out_channels": 64,
+    "gnn_conv_kwargs": {
+      "aggr": "softmax",
+      "learn_t": true,
+      "num_layers": 2,
+      "norm": null
+    }
+  }
+}

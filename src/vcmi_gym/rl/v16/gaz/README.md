@@ -22,6 +22,19 @@ Use `--device cuda` on a CUDA machine. Omit `--iterations` to train until stoppe
 - **Checkpoints:** `latest.pt` is a bare GNN state dict. `trainer.pt` also contains the optimizer, learner RNG, and completed iteration. Pass `--resume data/v16/gaz/trainer.pt` to continue; replay is refilled rather than loaded. Resuming keeps the saved learning rate unless `--lr-reset` is passed. New runs default to `3e-4`. Worker RNG state is not saved, so resuming does not reproduce the battle or search RNG streams of an uninterrupted run. If using a neural arena opponent, pass the same `--eval-baseline-weights` after resuming.
 - **Evaluation:** `--eval-games` plays a side-balanced set per selected mode against **BattleAI**. Use `--eval-mode greedy` to skip search, `--eval-mode search` to skip greedy, or `--eval-mode compare` (default) to run both. Pass `--eval-baseline-weights PATH` to use a frozen greedy neural opponent instead, e.g. the original PPO checkpoint. Arena search disables Gumbel noise. Against BattleAI, depth counts candidate decisions because VCMI plays BattleAI's replies between them. With `--eval-games 12 --eval-interval 3600`, evaluation runs after the first iteration, the final iteration of a bounded run, and any completed iteration where at least an hour has elapsed since the last evaluation finished. The interval defaults to `0` (evaluate every iteration); `--eval-games 0` disables evaluation regardless of the interval. The JSON names the opponent in `arena_opponent` and reports win rate and `mean_efficiency` for each mode. Self-play uses side 0's perspective (`wins` and `losses` mean side 0 and side 1 wins); both arena modes use the candidate's perspective. The separate `vcmi_gym.tools.arena` CLI also prints mean terminal army efficiency alongside win rate against opponents such as BattleAI.
 
+## Standalone JSON config
+
+Use [`example.json`](example.json) as a starting point. It defines the GAZ options in `training`, the `VcmiEnv` keyword arguments in `environment`, and the GNN architecture in `model`. No v15 config is required:
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.train \
+  --config src/vcmi_gym/rl/v16/gaz/example.json --device cuda --workers 8
+```
+
+Under `training`, use CLI names with underscores (`output_dir`, `learning_rate`, `eval_games`). Values use native JSON types, including `true` and `false` for flags; omit a setting or use `null` to leave it unspecified. Explicit CLI flags win over JSON, which wins over built-in defaults. Use flags such as `--no-wandb`, `--no-dry-run`, and `--no-root-batching` to override a JSON `true`. Provide `output_dir` either in `training` or with `--output-dir`. Relative paths are resolved from the working directory. `--map` overrides `environment.mapname`; `env_index` is only needed for legacy configs with multiple environments.
+
+Omit `weights` and `resume` for a new model. Legacy v15 configs still work. The standalone `gaz.evaluate` command also reads the new `model` and `environment` sections; its evaluation flags are separate from `training`.
+
 ## Learning rate schedule
 
 For a randomly initialized model, omit `--weights` and optionally add `--learning-rate 0.001 --lr-final 0.0001 --lr-decay-iterations 20`. This uses the initial rate for all learner updates in the first iteration, decays linearly to the final rate in iteration 20, and holds it there thereafter. The actual rate for each iteration appears as `learner.learning_rate` in JSON and `learner/learning_rate` in W&B.
@@ -72,6 +85,16 @@ Add `--profile --eval-games 0` to a short training run. Each iteration adds two 
 - `worker_profile`: checkpoint capture, root restores (including the final rewind), speculative simulator steps, and inference round trips (send through reply), with counts for captures, restores, steps, and requests. With `--root-only-checkpointing`, `replayed_steps` counts the speculative steps used to replay known edges. The times are **sums across workers**, not self-play wall time. Round trips include server processing and batching, so they are not an IPC-only measurement.
 
 Compare `selfplay.moves / selfplay.seconds` for throughput and `selfplay.inference.policy_value.graphs / batches` for average model batch size. The worker request count counts round trips, not graphs; one request can contain several graphs and can be split across model batches by `--inference-batch`. Profiling is off by default and does not instrument learner updates or arena games.
+
+## Inspect self-play policy targets
+
+Add `--target-diagnostics` to a training run to report `selfplay.target_diagnostics` in the iteration JSON. It uses the root logits search already computed and the exact float32 policy target stored in replay, so it requires no additional inference. To inspect one batch without saving a checkpoint, use `--dry-run --iterations 1 --updates 1 --eval-games 0` with the checkpoint and search settings you want to test.
+
+- `changed_move_rate`: fraction of positions with multiple legal moves where the played search move differed from the pre-search greedy move.
+- `target_top_matches_played_rate_on_changed`: among those changed moves, how often the stored target's argmax was the played move.
+- `mean_target_prob_played_on_changed` and `mean_target_prob_greedy_on_changed`: mean target mass on the two moves on those same positions.
+
+The counts are always present; rates and means are omitted when their denominator is zero. Gumbel noise can intentionally make the played move differ from the target's argmax, so a mismatch does not by itself indicate a bug. For comparison, repeat with `--gumbel-scale 0`, which removes exploration noise but can change the positions visited. These metrics describe the teacher's targets, not how well the learner fits them.
 
 ## Frozen-checkpoint benchmark
 

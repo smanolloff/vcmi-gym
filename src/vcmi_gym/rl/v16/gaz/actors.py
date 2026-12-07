@@ -24,14 +24,14 @@ if TYPE_CHECKING:
     from vcmi_gym.envs.v16.battle_session import BattleDecision
 
     from ..gnn_model import Observation
-    from .tree import TreeSession
+    from .tree import TreeResult, TreeSession
 
     class _GameSession[Checkpoint](TreeSession[BattleDecision, Checkpoint], Protocol):
         def reset(self) -> BattleDecision: ...
 
 
 type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64]]
-type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float]]
+type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float], TargetStats | None]
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,49 @@ class ActorStats:
     simulations: int = 0
     max_depth: int = 0
     efficiency_sum: float = 0.0
+
+
+@dataclass
+class TargetStats:
+    """Agreement between root policy, played move, and stored training target."""
+
+    positions: int = 0
+    changed: int = 0
+    target_top_is_played_on_changed: int = 0
+    played_probability_sum: float = 0.0
+    greedy_probability_sum: float = 0.0
+
+    def record(self, found: TreeResult, policy: NDArray[np.float32]) -> None:
+        """Count multi-action decisions and inspect the stored target on changed moves."""
+        if policy.size == 1:
+            return
+        self.positions += 1
+        greedy = found.greedy_slot
+        if found.action == found.action_ids.item(greedy):
+            return
+        played = int(np.flatnonzero(np.equal(found.action_ids, found.action)).item())
+        self.changed += 1
+        self.target_top_is_played_on_changed += int(np.argmax(policy)) == played
+        self.played_probability_sum += float(cast(np.float32, policy[played]))
+        self.greedy_probability_sum += float(cast(np.float32, policy[greedy]))
+
+
+def summarize_targets(workers: list[TargetStats]) -> dict[str, int | float]:
+    """Pool counts across workers before computing rates and means."""
+    positions = sum(s.positions for s in workers)
+    changed = sum(s.changed for s in workers)
+    result: dict[str, int | float] = {
+        "multi_action_positions": positions,
+        "changed_moves": changed,
+        "target_top_matches_played_on_changed": sum(s.target_top_is_played_on_changed for s in workers),
+    }
+    if positions:
+        result["changed_move_rate"] = changed / positions
+    if changed:
+        result["target_top_matches_played_rate_on_changed"] = result["target_top_matches_played_on_changed"] / changed
+        result["mean_target_prob_played_on_changed"] = sum(s.played_probability_sum for s in workers) / changed
+        result["mean_target_prob_greedy_on_changed"] = sum(s.greedy_probability_sum for s in workers) / changed
+    return result
 
 
 def army_efficiency(start: tuple[float, float], end: tuple[float, float]) -> float:
@@ -143,11 +186,14 @@ def run_batches[Checkpoint](
     with conn:
         while True:
             try:
-                config, mode, profile, game_index = cast(tuple[SearchConfig, str, bool, int | None], conn.recv())
+                config, mode, profile, target_diagnostics, game_index = cast(
+                    tuple[SearchConfig, str, bool, bool, int | None], conn.recv()
+                )
             except EOFError:
                 break
 
             stats = ActorStats()
+            targets = TargetStats() if target_diagnostics else None
             search_profile = SearchProfile() if profile else None
             inference_roundtrip_seconds = 0.0
             inference_requests = 0
@@ -185,7 +231,10 @@ def run_batches[Checkpoint](
                         stats.max_depth = max(stats.max_depth, found.depth_reached)
                         if mode == "selfplay":
                             assert np.array_equal(action_ids, found.action_ids), "Search target action order changed"
-                            trajectory.append((obs, player, found.action_weights.astype(np.float32)))
+                            policy = found.action_weights.astype(np.float32)
+                            if targets is not None:
+                                targets.record(found, policy)
+                            trajectory.append((obs, player, policy))
                     elif action_ids.size == 1:
                         action = action_ids.item(0)
                     else:
@@ -220,7 +269,7 @@ def run_batches[Checkpoint](
                     "inference_requests": inference_requests,
                 }
             )
-            conn.send(("done", (asdict(stats), timings)))
+            conn.send(("done", (asdict(stats), timings, targets)))
 
 
 @contextmanager
@@ -283,6 +332,7 @@ def collect_games(
     on_progress: Callable[[int, int], None] | None = None,
     progress_interval: float = 10.0,
     profile: bool = False,
+    target_diagnostics: bool = False,
 ) -> dict[str, object]:
     """Run one batch, leaving the workers idle after their final summaries."""
     kinds = {
@@ -291,6 +341,7 @@ def collect_games(
         "search": ("policy_value", "baseline"),
     }[mode]
     assert 1 <= len(actors) <= games, (len(actors), games)
+    assert not target_diagnostics or mode == "selfplay", mode
     pending = iter(range(games))
     # Arena modes use identical worker/side assignments for comparability.
     assignments = {
@@ -303,7 +354,7 @@ def collect_games(
             on_game(samples)
 
     for conn, assigned in assignments.items():
-        conn.send((config, mode, profile, next(assigned)))
+        conn.send((config, mode, profile, target_diagnostics, next(assigned)))
     summaries, inference = serve_inference(
         actors,
         predict,
@@ -315,7 +366,7 @@ def collect_games(
         progress_interval=progress_interval,
     )
     reports = cast(list[_WorkerSummary], summaries)
-    counters = [counters for counters, _ in reports]
+    counters = [counters for counters, _, _ in reports]
     stats: dict[str, object] = {
         key: (max if key == "max_depth" else sum)(s[key] for s in counters)
         for key in counters[0]
@@ -325,6 +376,10 @@ def collect_games(
     stats["mean_efficiency"] = sum(s["efficiency_sum"] for s in counters) / games
     stats["inference"] = {kind: asdict(s) for kind, s in inference.items()}
     if profile:
-        timings = [timings for _, timings in reports]
+        timings = [timings for _, timings, _ in reports]
         stats["worker_profile"] = {key: sum(s[key] for s in timings) for key in timings[0]}
+    if target_diagnostics:
+        targets = [target for _, _, target in reports if target is not None]
+        assert len(targets) == len(reports), len(targets)
+        stats["target_diagnostics"] = summarize_targets(targets)
     return stats

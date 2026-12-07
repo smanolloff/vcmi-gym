@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from numpy.typing import NDArray
 
-from .actors import army_efficiency, label_game
+from .actors import TargetStats, army_efficiency, label_game, summarize_targets
 from .test_gaz import FixedNoise
 from .train import LearningRateSchedule, scheduled_learning_rate
 from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
@@ -203,6 +203,16 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(found.action, 51)
         self.assertEqual(found.root_visits.tolist(), [0, 1])
         self.assertGreater(found.action_weights.item(0), found.action_weights.item(1))
+
+        targets = TargetStats()
+        policy = found.action_weights.astype(np.float32)
+        targets.record(found, policy)
+        summary = summarize_targets([targets, TargetStats(positions=9)])
+        self.assertEqual(summary["changed_move_rate"], 0.1)
+        self.assertEqual(summary["target_top_matches_played_rate_on_changed"], 0.0)
+        self.assertEqual(summary["mean_target_prob_played_on_changed"], policy.item(1))
+        self.assertEqual(summary["mean_target_prob_greedy_on_changed"], policy.item(0))
+        self.assertNotIn("mean_target_prob_played_on_changed", summarize_targets([TargetStats(positions=1)]))
 
     def test_leaf_backup_changes_sign_only_when_player_changes(self) -> None:
         """Back up the same value for consecutive decisions by one player."""

@@ -22,26 +22,26 @@ class _TrainConfig(TypedDict, total=False):
     env_metas: list[_EnvConfig]
 
 
-class _Config(TypedDict):
-    model: dict[str, object]
-    train: _TrainConfig
-
-
 def load_config(path: Path, env_index: int, mapname: str | None) -> tuple[dict[str, object], dict[str, object]]:
     """Load model settings and the selected battle configuration."""
-    config = cast(_Config, json.loads(path.read_text()))
-    train = config["train"]
-    if "env_metas" in train:
-        env_kwargs = dict(train["env_metas"][env_index]["kwargs"])
+    raw = cast(dict[str, object], json.loads(path.read_text()))
+    if "environment" in raw:
+        assert env_index == 0, "--env-index requires a legacy config with train.env_metas"
+        env_kwargs = dict(cast(dict[str, object], raw["environment"]))
+        env_kwargs.setdefault("ignored_edges", [])
     else:
-        assert env_index == 0, "--env-index requires train.env_metas"
-        assert "env" in train, "Expected train.env or train.env_metas in the config"
-        env_kwargs = dict(train["env"]["kwargs"])
+        train = cast(_TrainConfig, raw["train"])
+        if "env_metas" in train:
+            env_kwargs = dict(train["env_metas"][env_index]["kwargs"])
+        else:
+            assert env_index == 0, "--env-index requires train.env_metas"
+            assert "env" in train, "Expected environment, train.env, or train.env_metas in the config"
+            env_kwargs = dict(train["env"]["kwargs"])
     env_kwargs.pop("opponent", None)
     env_kwargs.update(vcmi_stats_mode="disabled", render_each_step=False)
     if mapname:
         env_kwargs["mapname"] = mapname
-    return config["model"], env_kwargs
+    return cast(dict[str, object], raw["model"]), env_kwargs
 
 
 def load_model(
