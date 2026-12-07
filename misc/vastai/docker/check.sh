@@ -30,7 +30,7 @@ fi
 
 function http() {
   curl --fail-with-body -sLH "Authorization: Bearer $VAST_API_KEY" \
-    --url "https://console.vast.ai/api/v0/instances/$VASTAI_INSTANCE_ID" \
+    --url "https://console.vast.ai/api/v1/instances/$VASTAI_INSTANCE_ID" \
     -X "$1" --json "$2"
 }
 

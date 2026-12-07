@@ -107,7 +107,7 @@ def vastai_search(blacklist: List[int]):
 
 def vastai_get(instance_id):
     logging.info(f"vastai_list_instances({instance_id})")
-    url = f"https://console.vast.ai/api/v0/instances/{instance_id}/?owner=me"
+    url = f"https://console.vast.ai/api/v1/instances/{instance_id}/?owner=me"
     headers = {"Authorization": f"Bearer {VASTAI_API_KEY}"}
     response = requests.get(url, headers=headers)
     logging.info(f"GET {url} {response.status_code}")
@@ -120,7 +120,7 @@ def vastai_get(instance_id):
 
 def vastai_list():
     logging.info("vastai_list()")
-    url = "https://console.vast.ai/api/v0/instances/?owner=me"
+    url = "https://console.vast.ai/api/v1/instances/?owner=me"
     headers = {"Authorization": f"Bearer {VASTAI_API_KEY}"}
     response = requests.get(url, headers=headers)
     logging.info(f"GET {url} {response.status_code}")
@@ -157,7 +157,7 @@ def vastai_rent(offer_id: int) -> int | None:
 
 def vastai_destroy(instance_id: int) -> None:
     logging.info(f"vastai_destroy({instance_id})")
-    url = f"https://console.vast.ai/api/v0/instances/{instance_id}/"
+    url = f"https://console.vast.ai/api/v1/instances/{instance_id}/"
     headers = {"Authorization": f"Bearer {VASTAI_API_KEY}"}
 
     response = requests.delete(url, headers=headers)
