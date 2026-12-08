@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from .actors import collect_games, game_workers
 from .inference import GNNInference, Predict, Prediction
 from .model import load_config, load_model
-from .tree import SearchConfig
+from .tree import DEFAULT_Q_MIN_SPAN, SearchConfig, ValueTarget
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
@@ -42,6 +42,8 @@ class _Args(Protocol):
     simulations: int
     root_actions: int
     depth: int
+    q_min_span: float
+    value_target: ValueTarget
     root_only_checkpointing: bool
     max_moves: int
     inference_batch: int
@@ -222,6 +224,8 @@ def evaluate(args: _Args) -> None:
         args.depth,
         gumbel_scale=0.0,
         root_only_checkpointing=args.root_only_checkpointing,
+        q_min_span=args.q_min_span,
+        value_target=args.value_target,
     )
     modes = ("greedy", "search") if args.mode == "compare" else (args.mode,)
     for mode in modes:
@@ -231,6 +235,8 @@ def evaluate(args: _Args) -> None:
             weights=str(args.weights),
             opponent=str(args.baseline_weights) if baseline is not None else "BattleAI",
             seed=args.seed,
+            q_min_span=search.q_min_span,
+            value_target=search.value_target,
             mirror_armies=env_kwargs.get("mirror_armies", False),
         )
         print(json.dumps(stats, sort_keys=True), flush=True)
@@ -250,6 +256,15 @@ def main() -> None:
     parser.add_argument("--simulations", type=int, default=128)
     parser.add_argument("--root-actions", type=int, default=8)
     parser.add_argument("--depth", type=int, default=8)
+    parser.add_argument(
+        "--q-min-span", type=float, default=DEFAULT_Q_MIN_SPAN, help="Q normalization floor in efficiency units"
+    )
+    parser.add_argument(
+        "--value-target",
+        choices=("absolute", "remaining"),
+        default="absolute",
+        help="match the frozen critic's objective",
+    )
     parser.add_argument("--root-only-checkpointing", action="store_true")
     parser.add_argument("--max-moves", type=int, default=0, help="decision cutoff; 0 disables it")
     parser.add_argument("--inference-batch", type=int, default=64)
@@ -279,9 +294,11 @@ def main() -> None:
     if min(counts) < 1 or args.games < 2 or args.games % 2 or args.workers > args.games:
         parser.error("require positive counts and seed, and an even game count >= workers")
     if min(args.max_moves, args.env_index) < 0 or not all(
-        isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.progress_interval)
+        isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.progress_interval, args.q_min_span)
     ):
-        parser.error("env-index, max-moves, batch wait, and progress interval must be nonnegative and finite")
+        parser.error(
+            "env-index, max-moves, batch wait, progress interval, and Q minimum span must be nonnegative and finite"
+        )
     evaluate(args)
 
 

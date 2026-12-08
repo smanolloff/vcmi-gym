@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import pairwise
 from time import perf_counter
-from typing import TYPE_CHECKING, Protocol, SupportsFloat, cast
+from typing import TYPE_CHECKING, Literal, Protocol, SupportsFloat, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +19,11 @@ if TYPE_CHECKING:
 type LeafPrediction = tuple[NDArray[np.float32] | NDArray[np.float64], SupportsFloat]
 type Evaluate = Callable[[Observation], LeafPrediction]
 type EvaluateBatch = Callable[[list[Observation]], list[LeafPrediction]]
+type ValueTarget = Literal["absolute", "remaining"]
+
+DEFAULT_Q_MIN_SPAN = 0.1
+# The difference between two clipped efficiency scores is in [-2, 2].
+REMAINING_VALUE_SCALE = 2.0
 
 
 class Decision(Protocol):
@@ -77,6 +82,9 @@ class SearchConfig:
     c_scale: float = 0.1
     root_only_checkpointing: bool = False
     root_batching: bool = True
+    q_min_span: float = DEFAULT_Q_MIN_SPAN
+    value_target: ValueTarget = "absolute"
+    legacy_root_schedule: bool = False
 
 
 @dataclass
@@ -103,6 +111,7 @@ class Node[Checkpoint]:
     visits: NDArray[np.int64]
     value_sums: NDArray[np.float64]
     checkpoint: Checkpoint | None
+    accrued_score: float
     children: dict[int, Node[Checkpoint] | float] = field(default_factory=dict)
 
 
@@ -117,6 +126,8 @@ class TreeResult:
     depth_reached: int
     greedy_slot: int
     played_slot: int
+    first_comparison_visits: int = 0
+    first_comparison_depth: int = 0
 
 
 def player_value(side0_value: float, player: int) -> float:
@@ -125,8 +136,11 @@ def player_value(side0_value: float, player: int) -> float:
     return side0_value if player == 0 else -side0_value
 
 
-def make_node[Checkpoint](
-    decision: Decision, prediction: LeafPrediction, checkpoint: Checkpoint | None
+def make_node[DecisionT: Decision, Checkpoint](
+    decision: DecisionT,
+    prediction: LeafPrediction,
+    checkpoint: Checkpoint | None,
+    accrued_score: Callable[[DecisionT], float] | None = None,
 ) -> Node[Checkpoint]:
     """Allocate edge statistics for an evaluated decision."""
     action_ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
@@ -137,14 +151,17 @@ def make_node[Checkpoint](
     value = float(raw_value)
     assert logits.shape == action_ids.shape and np.isfinite(logits).all(), (logits, action_ids)
     assert -1 <= value <= 1, value
+    score = 0.0 if accrued_score is None else accrued_score(decision)
+    assert -1 <= score <= 1, score
     return Node(
         player,
         action_ids.copy(),
         logits,
-        value,
+        value if accrued_score is None else value * REMAINING_VALUE_SCALE,
         np.zeros(logits.size, dtype=np.int64),
         np.zeros(logits.size),
         checkpoint,
+        score,
     )
 
 
@@ -159,7 +176,7 @@ def improved_logits[Checkpoint](node: Node[Checkpoint], config: SearchConfig) ->
     mixed_value = (node.value + total * prior_mean) / (1 + total)
     completed = np.full_like(node.logits, mixed_value)
     completed[visited] = q
-    span = np.ptp(completed)
+    span = max(config.q_min_span, float(np.ptp(completed)))
     if span == 0:
         return node.logits
     scale = (config.c_visit + node.visits.max()) * config.c_scale
@@ -271,14 +288,12 @@ def expand_leaf[DecisionT: Decision, Checkpoint](
 
 
 def backup[Checkpoint](path: list[tuple[Node[Checkpoint], int]], leaf: Node[Checkpoint] | float) -> None:
-    """Record one visit and convert the value to each acting player's perspective."""
-    value, player = (leaf.value, leaf.player) if isinstance(leaf, Node) else (leaf, 0)
-    for node, slot in reversed(path):
-        if node.player != player:
-            value = -value
+    """Back up the leaf score minus the change already accrued at each parent."""
+    # With discount 1, adding each intervening edge delta telescopes to these two offsets.
+    score = leaf.accrued_score + player_value(leaf.value, leaf.player) if isinstance(leaf, Node) else leaf
+    for node, slot in path:
         node.visits[slot] += 1
-        node.value_sums[slot] += value
-        player = node.player
+        node.value_sums[slot] += player_value(score - node.accrued_score, node.player)
 
 
 def expand_root_wave[DecisionT: Decision, Checkpoint](
@@ -289,6 +304,7 @@ def expand_root_wave[DecisionT: Decision, Checkpoint](
     terminal_value: Callable[[DecisionT, int], float | None],
     config: SearchConfig,
     profile: SearchProfile | None,
+    accrued_score: Callable[[DecisionT], float] | None = None,
 ) -> Node[Checkpoint] | None:
     """Evaluate each independent root child once before successive halving compares them."""
     pending: list[tuple[int, DecisionT, Checkpoint | None]] = []
@@ -306,7 +322,7 @@ def expand_root_wave[DecisionT: Decision, Checkpoint](
     if pending:
         predictions = evaluate_batch([decision.observation for _, decision, _ in pending])
         for (slot, decision, checkpoint), prediction in zip(pending, predictions, strict=True):
-            child = make_node(decision, prediction, checkpoint)
+            child = make_node(decision, prediction, checkpoint, accrued_score)
             root.children[slot] = child
             backup([(root, slot)], child)
     last = root.children[candidates.item(-1)]
@@ -322,6 +338,7 @@ def simulate[DecisionT: Decision, Checkpoint](
     terminal_value: Callable[[DecisionT, int], float | None],
     config: SearchConfig,
     profile: SearchProfile | None = None,
+    accrued_score: Callable[[DecisionT], float] | None = None,
 ) -> tuple[int, Node[Checkpoint] | None]:
     """Traverse cached edges and expand at most one new edge per simulation."""
     path: list[tuple[Node[Checkpoint], int]] = []
@@ -332,7 +349,7 @@ def simulate[DecisionT: Decision, Checkpoint](
             leaf = expand_leaf(session, current, path, terminal_value, config, profile)
             if isinstance(leaf, tuple):
                 decision, checkpoint = leaf
-                child = current = make_node(decision, evaluate(decision.observation), checkpoint)
+                child = current = make_node(decision, evaluate(decision.observation), checkpoint, accrued_score)
             else:
                 child, current = leaf, None
             node.children[slot] = child
@@ -353,6 +370,7 @@ def tree_search[DecisionT: Decision, Checkpoint](
     *,
     evaluate_batch: EvaluateBatch | None = None,
     profile: SearchProfile | None = None,
+    accrued_score: Callable[[DecisionT], float] | None = None,
 ) -> TreeResult:
     """
     Search and rewind without committing a move.
@@ -360,13 +378,16 @@ def tree_search[DecisionT: Decision, Checkpoint](
     `evaluate(obs)` returns legal logits and a value for the acting player.
     `evaluate_batch` optionally evaluates the first wave of root children in input order.
     `terminal_value(decision, depth)` returns None while playable or a score
-    for side 0. The caller must use the current decision ID to commit.
+    for side 0. If `accrued_score` is provided, the evaluator instead predicts
+    remaining efficiency divided by `REMAINING_VALUE_SCALE`; the callback
+    returns the efficiency so far for side 0. The caller uses the fresh ID to commit.
     """
     decision = session.decision
     assert terminal_value(decision, 0) is None, "Cannot search a completed battle"
     ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
     assert ids.size, "Playable decision has no legal actions"
     assert min(config.simulations, config.max_considered_actions, config.max_depth) > 0, config
+    assert np.isfinite(config.q_min_span) and config.q_min_span >= 0, config.q_min_span
     if ids.size == 1:
         return TreeResult(ids.item(0), ids.copy(), np.ones(1, dtype=np.float64), np.zeros(1, dtype=np.int64), 0, 0, 0)
 
@@ -380,38 +401,48 @@ def tree_search[DecisionT: Decision, Checkpoint](
     checkpoint = capture(session, profile)
     remaining = config.simulations
     depth_reached = 0
+    first_comparison_visits = first_comparison_depth = 0
 
     def run(slot: int | np.intp) -> None:
         nonlocal current, depth_reached, remaining
-        depth, current = simulate(session, current, root, int(slot), evaluate, terminal_value, config, profile)
+        depth, current = simulate(
+            session, current, root, int(slot), evaluate, terminal_value, config, profile, accrued_score
+        )
         depth_reached = max(depth_reached, depth)
         remaining -= 1
 
     try:
-        root = make_node(decision, evaluate(decision.observation), checkpoint)
+        root = make_node(decision, evaluate(decision.observation), checkpoint, accrued_score)
         current: Node[Checkpoint] | None = root
         candidates = np.argsort(-(root.logits + noise), kind="stable")[:k]
-        # Compare surviving actions only after equal additional visits. If the
-        # budget cannot fund a whole round, spend the remainder on the winner.
-        while len(candidates) > 1 and remaining >= len(candidates):
-            rounds = (len(candidates) - 1).bit_length()
-            visits_per_action = max(1, remaining // (rounds * len(candidates)))
+        # Compare only candidates with equal visits. Unpaired leftover visits
+        # cannot improve the final comparison and must not change its target.
+        while (count := len(candidates)) > 1 and remaining >= count:
+            rounds = (count - 1).bit_length()
+            visits_per_action = max(1, remaining // (rounds * count))
             for _ in range(visits_per_action):
                 if config.root_batching and evaluate_batch is not None and remaining == config.simulations:
                     current = expand_root_wave(
-                        session, root, candidates, evaluate_batch, terminal_value, config, profile
+                        session, root, candidates, evaluate_batch, terminal_value, config, profile, accrued_score
                     )
-                    remaining -= len(candidates)
+                    remaining -= count
                     depth_reached = 1
                 else:
                     for slot in cast(Iterable[np.intp], candidates):
                         run(slot)
+            if not first_comparison_visits:
+                first_comparison_visits = visits_per_action
+                first_comparison_depth = depth_reached
             scores = improved_logits(root, config) + noise
             order = np.argsort(-scores[candidates], kind="stable")
-            candidates = candidates[order[: (len(candidates) + 1) // 2]]
+            survivors = (count + 1) // 2
+            if not config.legacy_root_schedule:
+                survivors = max(1, min(survivors, remaining))
+            candidates = candidates[order[:survivors]]
         winner = candidates.item(0)
-        while remaining:
-            run(winner)
+        if k == 1 or config.legacy_root_schedule:
+            while remaining:
+                run(winner)
     finally:
         started = perf_counter() if profile is not None else 0.0
         restored_root = session.end_search(checkpoint)
@@ -429,4 +460,6 @@ def tree_search[DecisionT: Decision, Checkpoint](
         depth_reached,
         int(np.argmax(root.logits)),
         winner,
+        first_comparison_visits,
+        first_comparison_depth,
     )

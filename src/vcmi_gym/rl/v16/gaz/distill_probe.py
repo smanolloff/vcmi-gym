@@ -24,7 +24,7 @@ from .learning import policy_loss
 from .model import load_config, load_model
 from .rollouts import RolloutConfig, RolloutPair, battle_bootstrap, summarize_rollouts, summarize_teacher
 from .train import atomic_save
-from .tree import SearchConfig
+from .tree import DEFAULT_Q_MIN_SPAN, SearchConfig, ValueTarget
 
 if TYPE_CHECKING:
     from ..gnn_model import GNNModel
@@ -221,6 +221,8 @@ class Options(Protocol):
     simulations: int
     root_actions: int
     depth: int
+    q_min_span: float
+    value_target: ValueTarget
     updates: int
     measure_at: list[int]
     anchor_unchanged: bool
@@ -230,6 +232,7 @@ class Options(Protocol):
     rollout_sample_rate: float
     rollout_max_plies: int
     rollout_teacher_simulations: int
+    rollout_compare_legacy: bool
     train_batch: int
     learning_rate: float
 
@@ -239,6 +242,7 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
     pairs: list[RolloutPair] = []
     rows: list[dict[str, object]] = []
     battle_pairs: list[list[RolloutPair]] = []
+    heldout_pairs: list[list[RolloutPair]] = []
     margins: dict[str, list[tuple[float, RolloutPair]]] = {"train": [], "holdout": []}
     teacher_choices = {"greedy_action": 0, "search_action": 0, "different_action": 0}
     for split, battles in (("train", data.train), ("holdout", data.holdout)):
@@ -274,15 +278,22 @@ def save_rollout_report(data: ProbeData, output_dir: Path, metrics: dict[str, ob
                     )
             if current:
                 battle_pairs.append(current)
+                if split == "holdout":
+                    heldout_pairs.append(current)
     metrics["paired_rollouts"] = (
         summarize_rollouts(pairs) | {"sampled_battles": len(battle_pairs)} | battle_bootstrap(battle_pairs)
     )
+    metrics["heldout_paired_rollouts"] = summarize_rollouts(
+        [pair for battle in heldout_pairs for pair in battle]
+    ) | battle_bootstrap(heldout_pairs)
     if any(teacher_choices.values()):
-        metrics["rollout_teacher"] = {
-            "action_choices": teacher_choices,
+        comparisons = {
             "versus_greedy": summarize_teacher(battle_pairs, against_greedy=True),
             "versus_collection_search": summarize_teacher(battle_pairs, against_greedy=False),
+            "heldout_versus_greedy": summarize_teacher(heldout_pairs, against_greedy=True),
+            "heldout_versus_collection_search": summarize_teacher(heldout_pairs, against_greedy=False),
         }
+        metrics["rollout_teacher"] = {"action_choices": teacher_choices, **comparisons}
     metrics["rollout_target_margin"] = {
         split: {
             "all": summarize_rollouts([pair for _, pair in entries]),
@@ -335,7 +346,15 @@ def run_probe(options: Options) -> None:
             battles.append(list(battle))
             print(f"Collected {len(battles)}/{options.games} battles", file=sys.stderr, flush=True)
 
-        search = SearchConfig(options.simulations, options.root_actions, options.depth, gumbel_scale=0.0)
+        search = SearchConfig(
+            options.simulations,
+            options.root_actions,
+            options.depth,
+            gumbel_scale=0.0,
+            q_min_span=options.q_min_span,
+            value_target=options.value_target,
+        )
+        metrics["search_config"] = asdict(search)
         rollouts = (
             RolloutConfig(
                 options.rollout_pairs_per_game,
@@ -343,6 +362,7 @@ def run_probe(options: Options) -> None:
                 options.rollout_max_plies,
                 options.seed,
                 teacher_simulations=options.rollout_teacher_simulations,
+                compare_legacy=options.rollout_compare_legacy,
             )
             if options.rollout_pairs_per_game
             else None
@@ -460,6 +480,15 @@ def main() -> None:
     parser.add_argument("--simulations", type=int, default=32)
     parser.add_argument("--root-actions", type=int, default=8)
     parser.add_argument("--depth", type=int, default=32)
+    parser.add_argument(
+        "--q-min-span", type=float, default=DEFAULT_Q_MIN_SPAN, help="Q normalization floor in efficiency units"
+    )
+    parser.add_argument(
+        "--value-target",
+        choices=("absolute", "remaining"),
+        default="absolute",
+        help="match the frozen critic's objective",
+    )
     parser.add_argument("--updates", type=int, default=200)
     parser.add_argument("--measure-at", type=int, nargs="+", default=[], help="extra update steps to score and save")
     parser.add_argument(
@@ -475,7 +504,7 @@ def main() -> None:
         "--rollout-sample-rate",
         type=float,
         default=0.5,
-        help="sample this fraction of eligible overrides before the per-game cap",
+        help="sample this fraction of eligible positions before the per-game cap",
     )
     parser.add_argument(
         "--rollout-max-plies", type=int, default=200, help="per-branch cap, including the forced root move"
@@ -485,6 +514,11 @@ def main() -> None:
         type=int,
         default=0,
         help="also compare a higher-budget search action at the sampled rollout roots",
+    )
+    parser.add_argument(
+        "--rollout-compare-legacy",
+        action="store_true",
+        help="compare greedy, current search, and the legacy search variant on the same sampled roots",
     )
     parser.add_argument(
         "--verified-teacher-min-gain",
@@ -513,6 +547,10 @@ def main() -> None:
         not options.rollout_pairs_per_game or options.rollout_teacher_simulations <= options.simulations
     ):
         parser.error("--rollout-teacher-simulations requires paired collection and must exceed --simulations")
+    if options.rollout_compare_legacy and (not options.rollout_pairs_per_game or options.rollout_teacher_simulations):
+        parser.error("--rollout-compare-legacy requires paired collection and replaces the higher-budget teacher")
+    if not isfinite(options.q_min_span) or options.q_min_span < 0:
+        parser.error("Q minimum span must be finite and nonnegative")
     if options.summarize_rollouts_only and (options.reuse_dataset is None or options.anchor_unchanged):
         parser.error("--summarize-rollouts-only requires --reuse-dataset and does not fit an anchored student")
     if options.rollout_pairs_per_game and (options.reuse_dataset is not None or options.anchor_unchanged):

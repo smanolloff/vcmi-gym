@@ -28,6 +28,9 @@ class TrainingConfigTest(unittest.TestCase):
                             "games": 12,
                             "workers": 4,
                             "depth": 8,
+                            "q_min_span": 0.1,
+                            "value_target": "remaining",
+                            "value_warmup_iterations": 3,
                             "dry_run": True,
                             "profile": False,
                             "root_batching": True,
@@ -45,6 +48,8 @@ class TrainingConfigTest(unittest.TestCase):
                     str(path),
                     "--depth",
                     "4",
+                    "--q-min-span",
+                    "0.2",
                     "--no-dry-run",
                     "--profile",
                     "--no-root-batching",
@@ -55,6 +60,7 @@ class TrainingConfigTest(unittest.TestCase):
             model, env = load_config(args.config, args.env_index, args.map)
 
         self.assertEqual((args.games, args.workers, args.depth), (12, 4, 4))
+        self.assertEqual((args.q_min_span, args.value_target, args.value_warmup_iterations), (0.2, "remaining", 3))
         self.assertEqual((args.output_dir, args.iterations, args.eval_mode), (Path("out"), None, "greedy"))
         self.assertEqual((args.dry_run, args.profile, args.root_batching), (False, True, False))
         self.assertEqual(args.s3_uri, S3Destination("checkpoints", "gaz/run"))

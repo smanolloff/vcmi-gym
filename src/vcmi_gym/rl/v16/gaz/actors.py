@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 
 from .inference import PipeEndpoint, Predict, serve_inference
 from .rollouts import compare_rollouts
-from .tree import LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
+from .tree import REMAINING_VALUE_SCALE, LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
     from typing import Protocol
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
         def reset(self) -> BattleDecision: ...
 
 
-type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64]]
+type _Position = tuple[Observation, int, NDArray[np.float32] | NDArray[np.float64], float]
 type _WorkerSummary = tuple[dict[str, int | float], dict[str, int | float], TargetStats | None]
 
 
@@ -67,6 +67,10 @@ class ActorStats:
     cutoffs: int = 0
     moves: int = 0
     simulations: int = 0
+    simulation_budget: int = 0
+    root_comparisons: int = 0
+    first_comparison_visits_sum: int = 0
+    first_comparison_depth_sum: int = 0
     max_depth: int = 0
     efficiency_sum: float = 0.0
 
@@ -119,9 +123,13 @@ def army_efficiency(start: tuple[float, float], end: tuple[float, float]) -> flo
     return max(-1.0, min(1.0, (loss1 - loss0) / 1000.0))
 
 
-def label_game(trajectory: Iterable[_Position], side0_value: float) -> list[Sample]:
-    """Assign the final score to each position from its acting player's perspective."""
-    return [Sample(obs, player, policy, player_value(side0_value, player)) for obs, player, policy in trajectory]
+def label_game(trajectory: Iterable[_Position], side0_value: float, *, remaining: bool = False) -> list[Sample]:
+    """Label each decision with its acting player's final score or remaining change."""
+    scale = REMAINING_VALUE_SCALE if remaining else 1.0
+    return [
+        Sample(obs, player, policy, player_value((side0_value - (accrued if remaining else 0.0)) / scale, player))
+        for obs, player, policy, accrued in trajectory
+    ]
 
 
 def play_games(conn: PipeEndpoint, env_kwargs: dict[str, object], max_moves: int) -> None:
@@ -190,9 +198,12 @@ def run_batches[Checkpoint](
         assert (side0.BATTLE_SIDE, side1.BATTLE_SIDE) == (0, 1), (side0.BATTLE_SIDE, side1.BATTLE_SIDE)
         return side0.ARMY_VALUE_NOW_REL0, side1.ARMY_VALUE_NOW_REL0
 
+    def efficiency(decision: BattleDecision) -> float:
+        return army_efficiency(start_values, army_values(decision))
+
     def search_value(decision: BattleDecision, depth: int) -> float | None:
         winner, _ = result(decision, ply + depth)
-        return None if winner is None else army_efficiency(start_values, army_values(decision))
+        return None if winner is None else efficiency(decision)
 
     def greedy_action(decision: BattleDecision, kind: str) -> int:
         obs = decision.observation
@@ -208,22 +219,22 @@ def run_batches[Checkpoint](
     def measure_override(greedy: int, action: int, player: int, options: RolloutConfig) -> RolloutPair:
         max_plies = options.max_plies
         teacher_action = None
-        if options.teacher_simulations:
+        if options.compare_legacy or options.teacher_simulations:
+            reference = (
+                replace(config, q_min_span=0.0, legacy_root_schedule=True)
+                if options.compare_legacy
+                else replace(config, simulations=options.teacher_simulations)
+            )
             teacher_action = tree_search(
-                session,
-                evaluate,
-                search_value,
-                None,
-                replace(config, simulations=options.teacher_simulations),
-                evaluate_batch=evaluate_batch,
+                session, evaluate, search_value, None, reference, evaluate_batch=evaluate_batch, accrued_score=accrued
             ).action
 
-        def finish(decision: BattleDecision, depth: int) -> tuple[float, bool] | None:
+        def finish(decision: BattleDecision, depth: int) -> tuple[float, bool, bool | None] | None:
             winner, cutoff = result(decision, ply + depth)
             if winner is None and depth < max_plies:
                 return None
-            score = player_value(army_efficiency(start_values, army_values(decision)), player)
-            return score, cutoff or winner is None
+            incomplete = cutoff or winner is None
+            return player_value(efficiency(decision), player), incomplete, None if incomplete else winner == player
 
         return compare_rollouts(
             session, greedy, action, rollout_greedy, finish, max_plies=max_plies, teacher_action=teacher_action
@@ -238,6 +249,9 @@ def run_batches[Checkpoint](
             except EOFError:
                 break
 
+            remaining_value = config.value_target == "remaining"
+            accrued = efficiency if remaining_value else None
+            training = mode in ("selfplay", "value_warmup")
             stats = ActorStats()
             targets = TargetStats() if target_diagnostics else None
             search_profile = SearchProfile() if profile else None
@@ -247,7 +261,7 @@ def run_batches[Checkpoint](
                 decision = session.decision if first_game else session.reset()
                 first_game = False
                 start_values = army_values(decision)
-                if mode == "selfplay":
+                if training:
                     assert not native_opponent
                     candidate_side = None
                 else:
@@ -264,7 +278,7 @@ def run_batches[Checkpoint](
 
                     obs, player = decision.observation, decision.player
                     assert player is not None, decision.id
-                    action_ids = obs["active_action_ids"]
+                    action_ids: NDArray[np.int64] = obs["active_action_ids"]
                     if mode == "selfplay" or (mode == "search" and player == candidate_side):
                         found = tree_search(
                             session,
@@ -274,9 +288,16 @@ def run_batches[Checkpoint](
                             config,
                             evaluate_batch=evaluate_batch,
                             profile=search_profile,
+                            accrued_score=accrued,
                         )
                         action = found.action
                         stats.simulations += int(found.root_visits.sum())
+                        if action_ids.size > 1:
+                            stats.simulation_budget += config.simulations
+                        if found.first_comparison_visits:
+                            stats.root_comparisons += 1
+                            stats.first_comparison_visits_sum += found.first_comparison_visits
+                            stats.first_comparison_depth_sum += found.first_comparison_depth
                         stats.max_depth = max(stats.max_depth, found.depth_reached)
                         if mode == "selfplay":
                             assert np.array_equal(action_ids, found.action_ids), "Search target action order changed"
@@ -288,14 +309,19 @@ def run_batches[Checkpoint](
                             if (
                                 rollouts is not None
                                 and rollout_rng is not None
-                                and found.greedy_slot != found.played_slot
+                                and action_ids.size > 1
+                                and (rollouts.compare_legacy or found.greedy_slot != found.played_slot)
                                 and len(pairs) < rollouts.pairs_per_game
                                 and rollout_rng.random() < rollouts.sample_rate
                             ):
                                 pairs[ply] = measure_override(
                                     found.action_ids.item(found.greedy_slot), action, player, rollouts
                                 )
-                            trajectory.append((obs, player, policy))
+                            trajectory.append((obs, player, policy, 0.0 if accrued is None else accrued(decision)))
+                    elif mode == "value_warmup":
+                        action = greedy_action(decision, "policy")
+                        policy = np.equal(action_ids, action).astype(np.float32)
+                        trajectory.append((obs, player, policy, 0.0 if accrued is None else accrued(decision)))
                     else:
                         kind = "policy" if player == candidate_side else "baseline"
                         action = greedy_action(decision, kind)
@@ -303,16 +329,16 @@ def run_batches[Checkpoint](
                     decision = session.step(session.decision.id, action)
                     ply += 1
 
-                score = army_efficiency(start_values, army_values(decision))
+                score = efficiency(decision)
                 stats.efficiency_sum += player_value(score, 0 if candidate_side is None else candidate_side)
                 stats.games += 1
                 stats.moves += ply
                 stats.draws += winner == -1
                 stats.cutoffs += cutoff
-                if mode == "selfplay":
+                if training:
                     stats.wins += winner == 0
                     stats.losses += winner == 1
-                    samples = label_game(trajectory, score)
+                    samples = label_game(trajectory, score, remaining=remaining_value)
                     if moves is not None:
                         samples = [
                             replace(sample, search_moves=move) for sample, move in zip(samples, moves, strict=True)
@@ -404,6 +430,7 @@ def collect_games(
     """Run one batch, leaving the workers idle after their final summaries."""
     kinds = {
         "selfplay": ("policy_value",),
+        "value_warmup": ("policy",),
         "policy": ("policy", "baseline"),
         "search": ("policy_value", "baseline"),
     }[mode]
@@ -411,11 +438,13 @@ def collect_games(
     assert not (target_diagnostics or record_moves or rollouts is not None) or mode == "selfplay", mode
     if rollouts is not None:
         assert config.gumbel_scale == 0 and record_moves and on_game is not None, (config, record_moves)
+        assert not (rollouts.compare_legacy and rollouts.teacher_simulations), rollouts
         kinds = (*kinds, "policy")
     pending = iter(range(games))
     # Arena modes use identical worker/side assignments for comparability.
     assignments = {
-        conn: pending if mode == "selfplay" else iter(range(i, games, len(actors))) for i, conn in enumerate(actors)
+        conn: pending if mode in ("selfplay", "value_warmup") else iter(range(i, games, len(actors)))
+        for i, conn in enumerate(actors)
     }
 
     def dispatch(conn: PipeEndpoint, samples: Iterable[Sample]) -> None:
@@ -440,8 +469,13 @@ def collect_games(
     stats: dict[str, object] = {
         key: (max if key == "max_depth" else sum)(s[key] for s in counters)
         for key in counters[0]
-        if key != "efficiency_sum"
+        if key not in ("efficiency_sum", "first_comparison_visits_sum", "first_comparison_depth_sum")
     }
+    if compared := sum(s["root_comparisons"] for s in counters):
+        stats["mean_visits_per_action_at_first_comparison"] = (
+            sum(s["first_comparison_visits_sum"] for s in counters) / compared
+        )
+        stats["mean_max_depth_at_first_comparison"] = sum(s["first_comparison_depth_sum"] for s in counters) / compared
     assert stats["games"] == games, (stats["games"], games)
     stats["mean_efficiency"] = sum(s["efficiency_sum"] for s in counters) / games
     stats["inference"] = {kind: asdict(s) for kind, s in inference.items()}

@@ -36,6 +36,7 @@ def learn(
     *,
     updates: int,
     batch_size: int,
+    value_only: bool = False,
     on_update: Callable[[int], None] | None = None,
 ) -> dict[str, float]:
     """Fit the shared GNN to replay samples and report the mean losses."""
@@ -44,20 +45,25 @@ def learn(
     assert samples, "Replay contains no completed decisions"
     batch_size = min(batch_size, len(samples))
     losses: list[torch.Tensor] = []
-    model.train()
+    model.train(not value_only)
+    parameters = list(model.value_head.parameters() if value_only else model.parameters())
     for step in range(1, updates + 1):
         indices = cast(Iterable[np.intp], rng.choice(len(samples), size=batch_size, replace=False))
         chosen = [samples[i] for i in indices]
-        batch = graph_batch([s.observation for s in chosen], inference.device)
-        weights = torch.as_tensor(np.concatenate([s.policy for s in chosen]), device=inference.device)
+        batch = graph_batch([s.observation for s in chosen], inference.device, with_policy=not value_only)
         targets = torch.as_tensor([s.value for s in chosen], dtype=torch.float32, device=inference.device)
         optimizer.zero_grad(set_to_none=True)
-        (logits, graph_index, _, graph_count), values = policy_value(model, batch)
-        assert logits.shape == weights.shape, (logits.shape, weights.shape)
-        loss_p = policy_loss(logits.float(), graph_index, weights, graph_count)
+        if value_only:
+            values = model.forward_value(batch).flatten().float().tanh()
+            loss_p = values.new_zeros(())
+        else:
+            (logits, graph_index, _, graph_count), values = policy_value(model, batch)
+            weights = torch.as_tensor(np.concatenate([s.policy for s in chosen]), device=inference.device)
+            assert logits.shape == weights.shape, (logits.shape, weights.shape)
+            loss_p = policy_loss(logits.float(), graph_index, weights, graph_count)
         loss_v = functional.mse_loss(values, targets)
-        torch.autograd.backward(torch.add(loss_p, loss_v))
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        torch.autograd.backward(loss_p + loss_v, inputs=parameters if value_only else None)
+        torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
         optimizer.step()
         losses.append(torch.stack((loss_p.detach(), loss_v.detach())))
         if on_update is not None:

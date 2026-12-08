@@ -9,14 +9,14 @@ from unittest.mock import patch
 import numpy as np
 from numpy.typing import NDArray
 
-from .actors import TargetStats, army_efficiency, label_game, summarize_targets
+from .actors import Sample, TargetStats, army_efficiency, label_game, summarize_targets
 from .rollouts import Branch, RolloutPair, TeacherBranch, compare_rollouts, summarize_rollouts, summarize_teacher
 from .test_gaz import FixedNoise
 from .train import LearningRateSchedule, scheduled_learning_rate
 from .tree import LeafPrediction, SearchConfig, SearchProfile, make_node, simulate, tree_search
 
 if TYPE_CHECKING:
-    from ..gnn_model import Observation
+    from ..gnn_model import GNNModel, Observation
 
 
 class _Decision(NamedTuple):
@@ -102,13 +102,13 @@ class TreeTest(unittest.TestCase):
             }
         )
 
-        def finish(decision: _Decision, depth: int) -> tuple[float, bool] | None:
+        def finish(decision: _Decision, depth: int) -> tuple[float, bool, bool | None] | None:
             if decision.score is not None:
-                return decision.score, False
-            return (-0.3, True) if depth == 2 else None
+                return decision.score, False, True
+            return (-0.3, True, None) if depth == 2 else None
 
         pair = compare_rollouts(battle, 51, 33, lambda _: 7, finish, max_plies=2)
-        self.assertEqual(pair, RolloutPair(Branch(-0.3, True, 2), Branch(0.2, False, 2)))
+        self.assertEqual(pair, RolloutPair(Branch(-0.3, True, 2), Branch(0.2, False, 2, True)))
         self.assertEqual(battle.actions, [51, 7, 33, 7])
         self.assertFalse(battle.active)
         self.assertEqual(battle.position, "root")
@@ -121,25 +121,32 @@ class TreeTest(unittest.TestCase):
 
     def test_teacher_rollout_only_plays_a_distinct_action(self) -> None:
         """Reuse a matching branch and restore the root before a distinct third move."""
-        for teacher_action, expected in ((2, [1, 2]), (3, [1, 2, 3])):
-            with self.subTest(teacher_action=teacher_action):
+        for search_action, teacher_action, expected in ((2, 2, [1, 2]), (2, 3, [1, 2, 3]), (1, 3, [1, 3])):
+            with self.subTest(search_action=search_action, teacher_action=teacher_action):
                 battle = Session(
                     {"root": (0, {1: "0", 2: "0.2", 3: "0.4"}), "0": (None, {}), "0.2": (None, {}), "0.4": (None, {})}
                 )
 
-                def finish(decision: _Decision, _depth: int) -> tuple[float, bool] | None:
+                def finish(decision: _Decision, _depth: int) -> tuple[float, bool, bool]:
                     assert decision.score is not None
-                    return decision.score, False
+                    return decision.score, False, decision.score > 0.2
 
-                pair = compare_rollouts(battle, 1, 2, lambda _: 0, finish, max_plies=1, teacher_action=teacher_action)
+                pair = compare_rollouts(
+                    battle, 1, search_action, lambda _: 0, finish, max_plies=1, teacher_action=teacher_action
+                )
                 self.assertEqual(battle.actions, expected)
                 self.assertEqual(
-                    pair.teacher, TeacherBranch(teacher_action, Branch(0.2 if teacher_action == 2 else 0.4, False, 1))
+                    pair.teacher,
+                    TeacherBranch(
+                        teacher_action, Branch(0.2 if teacher_action == 2 else 0.4, False, 1, teacher_action == 3)
+                    ),
                 )
                 self.assertFalse(battle.active)
                 self.assertEqual(battle.position, "root")
                 summary = summarize_teacher([[pair]], against_greedy=False)
-                self.assertEqual(summary["mean_teacher_minus_reference"], 0 if teacher_action == 2 else 0.2)
+                expected_gain = {1: 0.4, 2: 0.2}[search_action] if teacher_action == 3 else 0
+                self.assertEqual(summary["mean_teacher_minus_reference"], expected_gain)
+                self.assertEqual(summary["mean_teacher_minus_reference_win_rate"], int(teacher_action == 3))
 
     def test_search_expands_each_edge_once_and_restores_root(self) -> None:
         """Jump to saved inner positions rather than replaying their root moves."""
@@ -247,6 +254,73 @@ class TreeTest(unittest.TestCase):
         self.assertGreater(found.action_weights.item(-1), 0)
         self.assertAlmostEqual(found.action_weights.sum(), 1)
 
+    def test_tiny_q_span_does_not_make_a_decisive_target(self) -> None:
+        """Keep the target near the prior when the Q gap is negligible."""
+        positions: dict[str, tuple[int | None, dict[int, str]]] = {
+            "root": (0, {0: "0", 1: "0.000000001"}),
+            "0": (None, {}),
+            "0.000000001": (None, {}),
+        }
+        config = SearchConfig(2, 2, 1, 0)
+        found = tree_search(Session(positions), evaluate, terminal_value, None, config)
+        np.testing.assert_allclose(found.action_weights, [0.5, 0.5], atol=1e-7)
+        self.assertEqual(found.action, 1)
+
+    def test_unpaired_budget_does_not_change_the_target_after_selection(self) -> None:
+        """Exclude the unmatched third visit even if it would flip the ranking."""
+        positions: dict[str, tuple[int | None, dict[int, str]]] = {
+            "root": (0, {0: "promising", 1: "safe"}),
+            "promising": (0, {2: "-1"}),
+            "safe": (0, {3: "0.5"}),
+            "-1": (None, {}),
+            "0.5": (None, {}),
+        }
+
+        def predict(obs: Observation) -> tuple[NDArray[np.float64], float]:
+            logits, _ = evaluate(obs)
+            ids = cast(NDArray[np.int64], obs["active_action_ids"])
+            return logits, {2: 0.6, 3: 0.5}[ids.item()] if ids.size == 1 else 0.0
+
+        found = tree_search(Session(positions), predict, terminal_value, None, SearchConfig(3, 2, 2, 0))
+        self.assertEqual(found.root_visits.tolist(), [1, 1])
+        self.assertEqual(found.action, int(np.argmax(found.action_weights)))
+        self.assertEqual((found.first_comparison_visits, found.first_comparison_depth), (1, 1))
+        legacy = tree_search(
+            Session(positions), predict, terminal_value, None, SearchConfig(3, 2, 2, 0, legacy_root_schedule=True)
+        )
+        self.assertEqual(legacy.root_visits.tolist(), [2, 1])
+        self.assertEqual(legacy.action, 0)
+        self.assertGreater(legacy.action_weights.item(1), 0.99)
+
+    def test_short_budget_funds_a_smaller_comparison_instead_of_one_action(self) -> None:
+        """Use the remaining budget to compare four of the original twelve candidates."""
+        battle = Session({"root": (0, dict.fromkeys(range(12), "0")), "0": (None, {})})
+        found = tree_search(battle, evaluate, terminal_value, None, SearchConfig(16, 12, 1, 0))
+        self.assertEqual(found.root_visits.tolist(), [2] * 4 + [1] * 8)
+
+    def test_remaining_value_backup_at_same_player_and_opponent_turns(self) -> None:
+        """Add accrued material change once, in the correct player's units."""
+        for child_player in (0, 1):
+            with self.subTest(child_player=child_player):
+                battle = Session({"root": (0, {12: "child"}), "child": (child_player, {7: "0.5"}), "0.5": (None, {})})
+
+                def accrued(decision: _Decision) -> float:
+                    ids = cast(NDArray[np.int64], decision.observation["active_action_ids"])
+                    return 0.2 if ids.item() == 12 else 0.4
+
+                root = make_node(battle.decision, evaluate(battle.decision.observation), battle.checkpoint(), accrued)
+
+                def leaf(obs: Observation, player: int = child_player) -> LeafPrediction:
+                    return evaluate(obs)[0], 0.15 if player == 0 else -0.15
+
+                config = SearchConfig()
+                _, current = simulate(battle, root, root, 0, leaf, terminal_value, config, accrued_score=accrued)
+                assert current is not None
+                self.assertAlmostEqual(root.value_sums.item(0), 0.5)  # .2 gained en route, .3 remaining at the child.
+                simulate(battle, current, root, 0, leaf, terminal_value, config, accrued_score=accrued)
+                self.assertAlmostEqual(root.value_sums.item(0), 0.8)  # Terminal .5 minus the root's .2 on visit 2.
+                self.assertAlmostEqual(current.value_sums.item(0), 0.1 if child_player == 0 else -0.1)
+
     def test_root_noise_changes_selection_but_not_policy_target(self) -> None:
         """Use noise to choose a move, not as part of the training target."""
         battle = Session({"root": (0, {12: "-1", 51: "-1"}), "-1": (None, {})})
@@ -315,10 +389,13 @@ class TreeTest(unittest.TestCase):
 
     def test_game_targets_use_player_not_move_parity(self) -> None:
         """Label stored observations by the actual player, not the step index."""
-        rows: list[tuple[Observation, int, NDArray[np.float64]]] = [({}, player, np.ones(1)) for player in (1, 1, 0, 1)]
+        rows: list[tuple[Observation, int, NDArray[np.float64], float]] = [
+            ({}, player, np.ones(1), accrued) for player, accrued in ((1, 0), (1, 0.2), (0, 0.2), (1, -0.2))
+        ]
         score = army_efficiency((700, 300), (200, 0))
         self.assertEqual(score, -0.2)
         self.assertEqual([s.value for s in label_game(rows, score)], [0.2, 0.2, -0.2, 0.2])
+        self.assertEqual([s.value for s in label_game(rows, score, remaining=True)], [0.1, 0.2, -0.2, 0.0])
         self.assertEqual(army_efficiency((700, 300), (600, 0)), 0.2)
         self.assertEqual(army_efficiency((300, 700), (0, 600)), -0.2)
 
@@ -370,6 +447,44 @@ class LearnerTest(unittest.TestCase):
         self.assertAlmostEqual(scheduled_learning_rate(schedule, 9), 0.00055)
         self.assertEqual(scheduled_learning_rate(schedule, 10), 0.0001)
         self.assertEqual(scheduled_learning_rate(schedule, 11), 0.0001)
+
+    def test_value_warmup_updates_only_the_value_head(self) -> None:
+        """Preserve the policy and shared features even with decoupled weight decay."""
+        import torch
+
+        from . import learning
+        from .inference import GNNInference
+
+        class Toy(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.trunk: torch.nn.Linear = torch.nn.Linear(1, 1)
+                self.value_head: torch.nn.Linear = torch.nn.Linear(1, 1)
+                self.policy_head: torch.nn.Linear = torch.nn.Linear(1, 1)
+
+            def forward_value(self, batch: torch.Tensor) -> torch.Tensor:
+                return cast(torch.Tensor, self.value_head(self.trunk(batch)))
+
+        model = Toy()
+        gnn = cast("GNNModel", cast(object, model))
+        inference = GNNInference(gnn, "cpu")
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        before = {name: p.detach().clone() for name, p in model.named_parameters()}
+        with patch.object(learning, "graph_batch", return_value=torch.ones((1, 1))):
+            learning.learn(
+                gnn,
+                inference,
+                optimizer,
+                [Sample({}, 0, np.ones(1), 1.0)],
+                np.random.default_rng(1),
+                updates=1,
+                batch_size=1,
+                value_only=True,
+            )
+        self.assertFalse(torch.equal(before["value_head.bias"], model.value_head.bias))
+        for name, parameter in model.named_parameters():
+            if not name.startswith("value_head."):
+                torch.testing.assert_close(parameter, before[name], rtol=0, atol=0)
 
     def test_ragged_policy_loss_matches_independent_log_softmax(self) -> None:
         """Normalize the policy loss per graph with finite gradients."""

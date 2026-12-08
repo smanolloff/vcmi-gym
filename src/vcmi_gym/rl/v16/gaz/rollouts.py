@@ -23,6 +23,7 @@ class RolloutConfig:
     max_plies: int
     seed: int
     teacher_simulations: int = 0
+    compare_legacy: bool = False
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class Branch:
     efficiency: float
     cutoff: bool
     plies: int
+    won: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -56,13 +58,13 @@ def compare_rollouts[DecisionT: Decision, Checkpoint](
     greedy: int,
     search: int,
     choose: Callable[[DecisionT], int],
-    finish: Callable[[DecisionT, int], tuple[float, bool] | None],
+    finish: Callable[[DecisionT, int], tuple[float, bool, bool | None] | None],
     *,
     max_plies: int,
     teacher_action: int | None = None,
 ) -> RolloutPair:
     """Force each root action, play greedily, then restore the real battle."""
-    assert greedy != search and max_plies >= 1, (greedy, search, max_plies)
+    assert max_plies >= 1, max_plies
     root = session.decision
     checkpoint = session.checkpoint()
 
@@ -71,16 +73,18 @@ def compare_rollouts[DecisionT: Decision, Checkpoint](
             decision = session.step(session.decision.id, action)
             result = finish(decision, depth)
             if result is not None:
-                score, cutoff = result
-                return Branch(score, cutoff, depth)
+                score, cutoff, won = result
+                return Branch(score, cutoff, depth, won)
             assert depth < max_plies, (depth, max_plies)
             action = choose(decision)
         raise AssertionError(max_plies)
 
     try:
         greedy_result = play(greedy)
-        session.restore(checkpoint)
-        search_result = play(search)
+        search_result = greedy_result
+        if search != greedy:
+            session.restore(checkpoint)
+            search_result = play(search)
         teacher = None
         if teacher_action is not None:
             if teacher_action == greedy:
@@ -142,6 +146,22 @@ def summarize_rollouts(pairs: list[RolloutPair]) -> dict[str, int | float]:
             search_better_by_at_least_0_01=sum(delta >= 0.01 for delta in deltas),
             greedy_better_by_at_least_0_01=sum(delta <= -0.01 for delta in deltas),
         )
+    win_pairs = [
+        (pair.greedy.won, pair.search.won)
+        for pair in pairs
+        if not (pair.greedy.cutoff or pair.search.cutoff)
+        and pair.greedy.won is not None
+        and pair.search.won is not None
+    ]
+    if win_pairs:
+        greedy_wins = sum(greedy for greedy, _ in win_pairs)
+        search_wins = sum(search for _, search in win_pairs)
+        summary.update(
+            pairs_with_winner_data=len(win_pairs),
+            greedy_wins=greedy_wins,
+            search_wins=search_wins,
+            mean_search_minus_greedy_win_rate=(search_wins - greedy_wins) / len(win_pairs),
+        )
     return summary
 
 
@@ -160,6 +180,14 @@ def summarize_teacher(battles: list[list[RolloutPair]], *, against_greedy: bool)
         "pairs": summary["pairs"],
         "complete_pairs": summary["complete_pairs"],
         **battle_bootstrap(matched),
+        **(
+            {
+                "pairs_with_winner_data": summary["pairs_with_winner_data"],
+                "mean_teacher_minus_reference_win_rate": summary["mean_search_minus_greedy_win_rate"],
+            }
+            if "pairs_with_winner_data" in summary
+            else {}
+        ),
         **(
             {
                 "mean_teacher_minus_reference": summary["mean_search_minus_greedy"],

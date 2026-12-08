@@ -236,7 +236,7 @@ class SchedulingTest(unittest.TestCase):
                     index = cast(int | None, pipe.recv())
                 timings: dict[str, int | float] = {}
                 targets = TargetStats(positions=2 * len(completed), changed=int(slow))
-                pipe.send(("done", ({"games": len(completed), "efficiency_sum": 0.0}, timings, targets)))
+                pipe.send(("done", (asdict(ActorStats(games=len(completed))), timings, targets)))
                 if not slow:
                     fast_drained.set()
 

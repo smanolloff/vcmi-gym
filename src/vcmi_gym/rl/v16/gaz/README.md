@@ -18,9 +18,51 @@ Use `--device cuda` on a CUDA machine. Omit `--iterations` to train until stoppe
 - **Search:** A worker saves the root and expanded positions below the depth cap. Search walks cached edges in Python and restores the parent checkpoint to simulate only a new edge. Terminal and depth-capped values are reused; the worker restores the root before committing the selected move. The root uses Gumbel sampling and successive halving; interior traversal allocates visits toward the improved policy. Workers send the first wave of playable root children in one inference request; later simulations are sequential. Use `--no-root-batching` for a one-graph-per-request baseline without changing the search budget. Targets are completed-Q policy weights over **all** legal actions in the root graph, not visit counts. Checkpoints restore RNG, so the tree models each path deterministically; it does not sample chance nodes. Snapshots are scoped to one real move. Use `--root-only-checkpointing` to keep only the root snapshot and replay known moves when expanding a deeper edge. It trades fewer snapshots for more simulator steps without changing the simulation budget or depth limit.
 - **Workers:** Each self-play worker boots VCMI once and resets the battle between games, including across iterations. Pending games go to the next worker that finishes, so use `--games` greater than `--workers` to keep a queue (e.g. `--games 48 --workers 24`). With one game per worker there is nothing to dispatch after a game finishes. The learner still waits for the entire batch, and battle seeds come from per-worker RNG streams, so assignment timing can change which battles are played. Set the environment's `user_timeout` high enough for learner updates and any arena games. By default, arena workers start only when evaluation is due, and each side/mode pool shuts down before the next starts. Use `--persistent-eval-workers` to start all training arena pools up front and reuse them if the machine can hold them alongside self-play. Persistent workers advance their RNG streams across evaluations instead of restarting from the same seeds. Both arena timeouts are set to `600 + --eval-interval` seconds, rounding fractional intervals up.
 - **Progress:** Startup prints the resolved GAZ options, including the effective learning rate and config path, to stderr. Phase changes and periodic updates go to stderr; per-iteration JSON metrics go to stdout. Self-play reports completed games and graphs evaluated, and the learner reports completed optimizer updates. Use `--progress-interval 5` for more frequent updates (default: 10 seconds), or `--progress-interval 0` to turn them off.
-- **Training:** Both sides play with the same frozen checkpoint during collection. Samples store the root graph (including local action IDs), search policy, and final army-value efficiency from the acting side's perspective. The only value target is `(enemy value lost - own value lost) / total starting army value`, bounded to `[-1, 1]`. Search uses the same score at battle end or at a round/move cutoff; cutoffs still count as draws in result metrics. A costly win can score below zero. The learner uses ragged policy cross-entropy and MSE on the `tanh`-bounded value output. Warm-starting from PPO reuses weights, not PPO's shaped-return objective.
+- **Training:** Both sides play with the same frozen checkpoint during collection. Samples store the root graph, search policy, and acting-side value target. The scored objective is `(enemy value lost - own value lost) / total starting army value`, clipped to `[-1, 1]` at battle end or a cutoff. A costly win can score below zero. New runs default to `--value-target remaining`: the critic fits half of `(final efficiency - efficiency so far)` so its target stays in `[-1, 1]`. Search converts its prediction back to efficiency units and backs up the accrued changes with discount 1. `--value-target absolute` fits final efficiency directly. The learner uses ragged policy cross-entropy and value MSE. Cutoffs still count as draws in result metrics.
 - **Checkpoints:** `latest.pt` is a bare GNN state dict. `trainer.pt` also contains the optimizer, learner RNG, and completed iteration. Pass `--resume data/v16/gaz/trainer.pt` to continue; replay is refilled rather than loaded. Resuming keeps the saved learning rate unless `--lr-reset` is passed. New runs default to `3e-4`. Worker RNG state is not saved, so resuming does not reproduce the battle or search RNG streams of an uninterrupted run. If using a neural arena opponent, pass the same `--eval-baseline-weights` after resuming.
 - **Evaluation:** `--eval-games` plays a side-balanced set per selected mode against **BattleAI**. Use `--eval-mode greedy` to skip search, `--eval-mode search` to skip greedy, or `--eval-mode compare` (default) to run both. Pass `--eval-baseline-weights PATH` to use a frozen greedy neural opponent instead, e.g. the original PPO checkpoint. Arena search disables Gumbel noise. Against BattleAI, depth counts candidate decisions because VCMI plays BattleAI's replies between them. With `--eval-games 12 --eval-interval 3600`, evaluation runs after the first iteration, the final iteration of a bounded run, and any completed iteration where at least an hour has elapsed since the last evaluation finished. The interval defaults to `0` (evaluate every iteration); `--eval-games 0` disables evaluation regardless of the interval. The JSON names the opponent in `arena_opponent` and reports win rate and `mean_efficiency` for each mode. Self-play uses side 0's perspective (`wins` and `losses` mean side 0 and side 1 wins); both arena modes use the candidate's perspective. The separate `vcmi_gym.tools.arena` CLI also prints mean terminal army efficiency alongside win rate against opponents such as BattleAI.
+
+## Check the search teacher before training
+
+From the repository root, compare greedy play, current search, and legacy search on the **same sampled decisions** from an existing GAZ checkpoint. This is a frozen probe; it does not train a student. Use `--device cpu` if CUDA is unavailable, and prefix commands with `VCMIGYM_DEBUG=1` if your native connector requires it.
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.distill_probe \
+  --config data/v15/pdpspars-202610132318-config.json \
+  --weights data/v16/gaz/latest.pt --value-target absolute \
+  --output-dir data/v16/gaz-fixed-probe --device cuda --seed 49 \
+  --games 24 --holdout-games 8 --workers 8 \
+  --simulations 33 --root-actions 4 --depth 12 \
+  --rollout-compare-legacy --rollout-pairs-per-game 6 \
+  --rollout-sample-rate 0.15 --rollout-max-plies 250
+```
+
+The legacy branch uses exact per-node min-max scaling and can spend an unpaired budget remainder on its winner. Current search uses `--q-min-span 0.1` by default, in army-efficiency units, and leaves a visit unused if it cannot be paired at the final comparison. It still uses a soft policy target over all legal actions; the played action need not be its argmax. See `heldout_paired_rollouts` for current search minus greedy and `rollout_teacher.heldout_versus_collection_search` for **legacy minus current**. Report the cutoff counts alongside complete-pair efficiency and win-rate deltas. The probe samples multiple-action positions even when the searches agree; it reuses identical branches. Its per-game cap makes it a sample of the positions reached, not a uniform sample of all possible positions.
+
+To reuse a policy with the remaining-material objective, first fit only the value head on greedy games. The trunk and policy head stay frozen. For example:
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.train \
+  --config data/v15/pdpspars-202610132318-config.json \
+  --weights data/v15/pdpspars-202610132318-model-ppo.pt \
+  --output-dir data/v16/gaz-remaining --device cuda --seed 101 \
+  --value-target remaining --value-warmup-iterations 3 \
+  --iterations 3 --games 24 --workers 8 --updates 32
+```
+
+Run the paired probe again with `--weights data/v16/gaz-remaining/latest.pt --value-target remaining`, a new output directory, and without `--rollout-compare-legacy` to check overrides against greedy. Keep the probe seed distinct from the warmup seed. If the frozen teacher improves on greedy, start joint training from the warmed checkpoint:
+
+```sh
+python -m vcmi_gym.rl.v16.gaz.train \
+  --config data/v15/pdpspars-202610132318-config.json \
+  --resume data/v16/gaz-remaining/trainer.pt \
+  --output-dir data/v16/gaz-remaining --device cuda --seed 101 \
+  --iterations 5 --games 24 --workers 8 --updates 32 \
+  --simulations 33 --root-actions 4 --depth 12 --target-diagnostics \
+  --eval-games 12 --eval-mode compare
+```
+
+`trainer.pt` records the critic objective and value warmup length; older trainer checkpoints resume with the absolute objective. To change objectives, start a new run with `--weights` rather than `--resume`. Bare `latest.pt` files don’t record the objective; pass `--value-target remaining` to standalone `gaz.evaluate` and `gaz.distill_probe` for such a critic. Self-play reports actual `simulations` versus `simulation_budget` and the mean visits per action and maximum depth at the first root comparison.
 
 ## Standalone JSON config
 
@@ -123,7 +165,7 @@ This mode requires fresh games, because an existing dataset does not contain res
 
 Use `--summarize-rollouts-only --reuse-dataset path/to/dataset.pkl` with the original config and checkpoint and a new output directory to re-report existing paired data without loading a model or starting workers. The report includes a whole-battle bootstrap interval for the overall pair-weighted mean and split-specific results at fixed thresholds for `target probability(search) − target probability(greedy)`. The held-out threshold results are exploratory; don't choose a threshold using those same holdout battles and treat the result as independent validation.
 
-Add `--rollout-teacher-simulations 128` (or another budget greater than `--simulations`) to compare a higher-budget search action on the same sampled roots. The higher-budget action is not played in the real game. It reuses the already measured continuation when it agrees with either tested action. `rollout_teacher` reports its action choices and deltas against both references, conditional on the collection search having disagreed with greedy.
+Add `--rollout-teacher-simulations 128` (or another budget greater than `--simulations`) to compare a higher-budget search action on the same sampled roots. Use either this option or `--rollout-compare-legacy`, not both. The higher-budget action is not played in the real game. It reuses the already measured continuation when it agrees with either tested action. `rollout_teacher` reports its action choices and deltas against both references, conditional on the collection search having disagreed with greedy.
 
 Reuse a dataset with higher-budget rollouts and pass `--verified-teacher-min-gain 0.01` to add `verified-teacher.pt`. It learns a one-hot higher-budget action only where both its branch and the greedy branch finish and its measured efficiency gain meets the threshold. On all other positions it matches the frozen warm-start distribution. Train and holdout remain split by battle; `verified_teacher_agreement` and `other_warm_start_agreement` measure success on the two groups. The filter uses recorded outcomes, so it is an offline labeling rule, not a way to choose actions at inference time.
 

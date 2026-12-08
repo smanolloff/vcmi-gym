@@ -32,7 +32,7 @@ from .run_io import (
     parse_s3_destination,
     upload_checkpoint,
 )
-from .tree import SearchConfig
+from .tree import DEFAULT_Q_MIN_SPAN, SearchConfig, ValueTarget
 
 
 class _TrainingArgs(Protocol):
@@ -59,6 +59,9 @@ class _TrainingArgs(Protocol):
     root_batching: bool
     depth: int
     gumbel_scale: float
+    q_min_span: float
+    value_target: ValueTarget | None
+    value_warmup_iterations: int | None
     max_moves: int
     updates: int
     train_batch: int
@@ -107,6 +110,8 @@ class _Checkpoint(TypedDict):
     rng: dict[str, object]
     iteration: int
     learning_rate_schedule: NotRequired[LearningRateSchedule | None]
+    value_target: NotRequired[ValueTarget]
+    value_warmup_iterations: NotRequired[int]
 
 
 class _BatchOptions(TypedDict):
@@ -163,8 +168,16 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
     schedule: LearningRateSchedule | None = None
     use_cli_rate = args.resume is None or args.lr_reset
     constant_rate = args.learning_rate if use_cli_rate and args.lr_decay_iterations is None else None
+    value_target: ValueTarget = args.value_target or "remaining"
+    warmup_iterations = args.value_warmup_iterations or 0
     if args.resume:
         saved = cast(_Checkpoint, torch.load(args.resume, weights_only=True, map_location="cpu"))
+        value_target = saved.get("value_target", "absolute")
+        assert args.value_target is None or args.value_target == value_target, (
+            f"Checkpoint uses {value_target!r} values, not {args.value_target!r}; use --weights for a new objective"
+        )
+        if args.value_warmup_iterations is None:
+            warmup_iterations = saved.get("value_warmup_iterations", 0)
         load_model_state(model, saved["model"])
         optimizer.load_state_dict(saved["optimizer"])
         if not use_cli_rate:
@@ -195,12 +208,16 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
         args.gumbel_scale,
         root_only_checkpointing=args.root_only_checkpointing,
         root_batching=args.root_batching,
+        q_min_span=args.q_min_span,
+        value_target=value_target,
     )
     cli_config = {
         key: str(value) if isinstance(value, (Path, S3Destination)) else value
         for key, value in cast(dict[str, object], vars(args)).items()
     }
     cli_config["learning_rate"] = set_learning_rate(start_iteration + 1)
+    cli_config["value_target"] = value_target
+    cli_config["value_warmup_iterations"] = warmup_iterations
     cli_config["lr_final"] = schedule["final"] if schedule is not None else None
     cli_config["lr_decay_iterations"] = schedule["iterations"] if schedule is not None else None
     print(f"GAZ training config: {json.dumps(cli_config, sort_keys=True)}", file=sys.stderr, flush=True)
@@ -284,7 +301,11 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
             if end_iteration is not None:
                 prefix += f"/{end_iteration}"
             completed_games = 0
-            report(f"{prefix} self-play: starting {args.games} games")
+            value_only = iteration <= warmup_iterations
+            mode = "value_warmup" if value_only else "selfplay"
+            if warmup_iterations and iteration == warmup_iterations + 1:
+                replay.clear()
+            report(f"{prefix} {mode}: starting {args.games} games")
 
             def record_game(samples: Iterable[Sample]) -> None:
                 nonlocal completed_games
@@ -304,14 +325,16 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                 predictor,
                 config,
                 games=args.games,
+                mode=mode,
                 profile=args.profile,
-                target_diagnostics=args.target_diagnostics,
+                target_diagnostics=args.target_diagnostics and not value_only,
                 on_game=record_game,
                 on_progress=selfplay_progress if interval else None,
                 progress_interval=interval,
                 **batch_kwargs,
             )
             collection["seconds"] = perf_counter() - start
+            collection["mode"] = mode
             if profile is not None:
                 collection["inference_profile"] = asdict(profile)
             learning_rate = set_learning_rate(iteration)
@@ -337,6 +360,7 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                 rng,
                 updates=args.updates,
                 batch_size=args.train_batch,
+                value_only=value_only,
                 on_update=learner_progress if interval else None,
             )
             update["learning_rate"] = learning_rate
@@ -350,6 +374,8 @@ def run_training(args: _TrainingArgs, services: ExitStack) -> None:
                         "model": state,
                         "optimizer": optimizer.state_dict(),
                         "learning_rate_schedule": schedule,
+                        "value_target": value_target,
+                        "value_warmup_iterations": warmup_iterations,
                         "rng": rng.bit_generator.state,
                     },
                     args.output_dir / "trainer.pt",
@@ -473,6 +499,17 @@ def parse_args(argv: list[str] | None = None) -> _TrainingArgs:
     )
     parser.add_argument("--depth", type=int, default=8, help="maximum actions from the root per simulation")
     parser.add_argument("--gumbel-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--q-min-span", type=float, default=DEFAULT_Q_MIN_SPAN, help="Q normalization floor in efficiency units"
+    )
+    parser.add_argument(
+        "--value-target",
+        choices=("remaining", "absolute"),
+        help="critic objective (default: remaining, or saved on resume)",
+    )
+    parser.add_argument(
+        "--value-warmup-iterations", type=int, help="fit only the value head on greedy games through this iteration"
+    )
     parser.add_argument("--max-moves", type=int, default=0, help="additional per-battle action cutoff; 0 disables it")
     parser.add_argument("--updates", type=int, default=16)
     parser.add_argument("--train-batch", type=int, default=32)
@@ -553,8 +590,10 @@ def parse_args(argv: list[str] | None = None) -> _TrainingArgs:
         parser.error("counts and seed must be positive, with games >= workers")
     if min(args.max_moves, args.eval_games, args.env_index) < 0 or args.eval_games % 2:
         parser.error("max-moves and env-index must be nonnegative, and eval-games must be nonnegative and even")
-    if not all(isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale)):
-        parser.error("batch wait and Gumbel scale must be finite and nonnegative")
+    if not all(isfinite(v) and v >= 0 for v in (args.batch_wait_ms, args.gumbel_scale, args.q_min_span)):
+        parser.error("batch wait, Gumbel scale, and Q minimum span must be finite and nonnegative")
+    if args.value_warmup_iterations is not None and args.value_warmup_iterations < 0:
+        parser.error("value-warmup-iterations must be nonnegative")
     if args.learning_rate is not None and (not isfinite(args.learning_rate) or args.learning_rate <= 0):
         parser.error("learning-rate must be finite and positive when specified")
     if args.lr_reset and (args.resume is None or args.learning_rate is None):
