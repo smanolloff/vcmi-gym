@@ -1,5 +1,7 @@
 import json
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Lock
 from typing import cast
@@ -45,8 +47,9 @@ class ToyModel(nn.Module):
         self.value_head: nn.Linear = nn.Linear(1, 1)
 
 
+@pytest.mark.parametrize("wandb", [False, True])
 def test_cli_trains_only_policy_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], wandb: bool
 ) -> None:
     """Check seed pairing, the frozen opponent, and the saved checkpoint end to end without VCMI."""
     original = cast(dict[str, Tensor], ToyModel().state_dict())
@@ -55,6 +58,38 @@ def test_cli_trains_only_policy_head(
     output = tmp_path / "run"
     seeds: list[int] = []
     candidate_weights: list[Tensor] = []
+    logged: list[dict[str, int | float]] = []
+    lifecycle: list[str] = []
+    definitions: list[tuple[str, str | None]] = []
+
+    class Tracker:
+        """Record coordinator logging without a W&B account."""
+
+        id: str = "test-run"
+        entity: str = "test-team"
+
+        def define_metric(self, name: str, *, step_metric: str | None = None) -> None:
+            """Record a metric axis definition."""
+            definitions.append((name, step_metric))
+
+        def log(self, metrics: dict[str, int | float]) -> None:
+            """Record one generation or held-out result."""
+            logged.append(metrics)
+
+    @contextmanager
+    def open_wandb(**settings: object) -> Generator[Tracker]:
+        assert wandb
+        assert settings["project"] == "benchmarks"
+        assert settings["group"] == "v16-es"
+        assert settings["name"] == output.name
+        config = cast(dict[str, dict[str, object]], settings["config"])
+        assert config["training"]["objective"] == "efficiency"
+        assert config["training"]["eval_seed"] == es.EVAL_SEED_OFFSET + 4
+        lifecycle.append("opened")
+        try:
+            yield Tracker()
+        finally:
+            lifecycle.append("closed")
 
     def load_model(_config: object, _edges: object, _device: str, weights: Path) -> GNNModel:
         assert weights == model_path
@@ -91,6 +126,7 @@ def test_cli_trains_only_policy_head(
     monkeypatch.setattr(es, "load_config", load_config)
     monkeypatch.setattr(es, "load_model", load_model)
     monkeypatch.setattr(es, "run_arena", run_arena)
+    monkeypatch.setattr(es, "open_wandb", open_wandb)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -115,11 +151,15 @@ def test_cli_trains_only_policy_head(
             "3",
             "--batch-wait-ms",
             "2.5",
+            "--eval-every",
+            "2",
+            *(["--wandb", "--wandb-project", "benchmarks"] if wandb else []),
         ],
     )
     es.main()
 
-    assert seeds == [10, 4, 4, 7, 7, 10]
+    eval_seed = es.EVAL_SEED_OFFSET + 4
+    assert seeds == [eval_seed, 4, 4, 7, 7, eval_seed]
     before, plus1, minus1, plus2, minus2, after = candidate_weights
     torch.testing.assert_close((plus1 + minus1) / 2, before)
     assert ((plus2 + minus2) / 2)[0].item() > before[0].item()
@@ -144,6 +184,17 @@ def test_cli_trains_only_policy_head(
     assert reports[1]["forward_seconds"] == pytest.approx(0.012)
     assert reports[1]["mean_forward_ms"] == pytest.approx(4.0)
     assert reports[1]["mean_forward_batch_size"] == pytest.approx(8 / 3)
+    if wandb:
+        assert lifecycle == ["opened", "closed"]
+        assert definitions == [("iteration", None), ("train/*", "iteration"), ("eval/*", "iteration")]
+        assert [row["iteration"] for row in logged] == [0, 1, 2, 2]
+        assert logged[0]["eval/mean_efficiency"] == reports[0]["mean_efficiency"]
+        assert logged[1]["train/remote_pairs"] == 0
+        assert logged[1]["train/moves_per_second"] == reports[1]["moves_per_second"]
+        assert logged[1]["train/mean_forward_ms"] == pytest.approx(4.0)
+        assert logged[3]["eval/mean_efficiency"] == reports[3]["mean_efficiency"]
+    else:
+        assert not lifecycle and not logged
 
 
 def test_concurrent_pairs_match_serial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,3 +271,112 @@ def test_concurrent_pairs_match_serial(tmp_path: Path, monkeypatch: pytest.Monke
         initial = torch.cat([original["policy_head.weight"].flatten(), original["policy_head.bias"]])
         torch.testing.assert_close((plus + minus) / 2, initial)
     torch.testing.assert_close(checkpoints[0], checkpoints[1], rtol=0, atol=0)
+
+
+def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Split training reproduces uninterrupted training and continues the same W&B axis."""
+    initial = tmp_path / "initial.pt"
+    original = cast(dict[str, Tensor], ToyModel().state_dict())
+    torch.save(original, initial)
+    logged: list[dict[str, int | float]] = []
+    opens: list[tuple[object, object, object]] = []
+    seeds: list[int] = []
+
+    class Tracker:
+        """In-memory W&B run."""
+
+        id: str = "run-123"
+        entity: str = "test-team"
+
+        def define_metric(self, _name: str, *, step_metric: str | None = None) -> None:
+            """Check custom iteration axes."""
+            assert step_metric in (None, "iteration")
+
+        def log(self, metrics: dict[str, int | float]) -> None:
+            """Collect logged rows from both training segments."""
+            logged.append(metrics)
+
+    @contextmanager
+    def open_wandb(**settings: object) -> Generator[Tracker]:
+        opens.append((settings["run_id"], settings["entity"], settings["must_resume"]))
+        yield Tracker()
+
+    def load_model(_config: object, _edges: object, _device: str, weights: Path | None) -> GNNModel:
+        model = ToyModel().eval()
+        if weights is not None:
+            assert weights == initial
+            model.load_state_dict(original)
+        return cast(GNNModel, cast(object, model))
+
+    def load_config(_path: Path, _index: int, _map: str | None) -> tuple[dict[str, object], dict[str, object]]:
+        return {}, {"ignored_edges": []}
+
+    def run_arena(
+        options: MatchOptions,
+        _env: dict[str, object],
+        candidate: GNNInference,
+        baseline: GNNInference | None,
+        _search: SearchConfig,
+        _mode: str,
+    ) -> dict[str, object]:
+        assert baseline is not None
+        torch.testing.assert_close(baseline.model.state_dict(), original)
+        vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
+        seeds.append(options.seed)
+        return {"win_rate": 0.0, "mean_efficiency": (vector[0] - 0.5 * vector[1]).item(), "moves": 8, "cutoffs": 0}
+
+    monkeypatch.setattr(es, "load_config", load_config)
+    monkeypatch.setattr(es, "load_model", load_model)
+    monkeypatch.setattr(es, "run_arena", run_arena)
+    monkeypatch.setattr(es, "open_wandb", open_wandb)
+
+    def run(*flags: str) -> None:
+        monkeypatch.setattr(sys, "argv", ["es.train", *flags])
+        es.main()
+
+    common = ["--config", "config.json", "--weights", str(initial), "--directions", "2", "--workers", "3"]
+    full = tmp_path / "full"
+    run(*common, "--output-dir", str(full), "--iterations", "3")
+    full_seeds = [seed for seed in seeds if seed < es.EVAL_SEED_OFFSET]
+    seeds.clear()
+    split = tmp_path / "split"
+    run(*common, "--output-dir", str(split), "--iterations", "1", "--wandb")
+    (split / "latest.pt").unlink()
+    run("--resume", str(split / "trainer.pt"), "--iterations", "2")
+
+    assert opens == [(None, None, False), ("run-123", "test-team", True)]
+    assert [row["iteration"] for row in logged] == [0, 1, 1, 2, 3, 3]
+    assert [row["eval/seed"] for row in logged if "eval/seed" in row] == [es.EVAL_SEED_OFFSET + 1] * 3
+    assert [seed for seed in seeds if seed < es.EVAL_SEED_OFFSET] == full_seeds
+    expected = cast(es.TrainerState, torch.load(full / "trainer.pt", weights_only=True))
+    actual = cast(es.TrainerState, torch.load(split / "trainer.pt", weights_only=True))
+    assert actual["iteration"] == expected["iteration"] == 3
+    assert actual["rng"] == expected["rng"]
+    assert actual["wandb_run_id"] == "run-123" and actual["wandb_entity"] == "test-team"
+    torch.testing.assert_close(actual["model"], expected["model"], rtol=0, atol=0)
+    torch.testing.assert_close(actual["optimizer"], expected["optimizer"], rtol=0, atol=0)
+    with pytest.raises(SystemExit) as exc:
+        run("--resume", str(split / "trainer.pt"), "--workers", "2")
+    assert exc.value.code == 2
+
+    def until_interrupted(
+        options: MatchOptions,
+        env: dict[str, object],
+        candidate: GNNInference,
+        baseline: GNNInference | None,
+        search: SearchConfig,
+        mode: str,
+    ) -> dict[str, object]:
+        if options.seed == 31:  # First pair of generation 11.
+            raise KeyboardInterrupt
+        return run_arena(options, env, candidate, baseline, search, mode)
+
+    monkeypatch.setattr(es, "run_arena", until_interrupted)
+    logged.clear()
+    with pytest.raises(SystemExit) as exc:
+        run("--resume", str(split / "trainer.pt"))
+    assert exc.value.code == 130
+    assert [row["iteration"] for row in logged if "train/games" in row] == list(range(4, 11))
+    assert [row["iteration"] for row in logged if "eval/mean_efficiency" in row] == [10]
+    saved = cast(es.TrainerState, torch.load(split / "trainer.pt", weights_only=True))
+    assert saved["iteration"] == 10

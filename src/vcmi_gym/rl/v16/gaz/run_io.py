@@ -34,12 +34,27 @@ def flatten_metrics(metrics: Mapping[str, object], prefix: str = "") -> dict[str
 
 
 @contextmanager
-def open_wandb(*, project: str, group: str, name: str, run_id: str | None, config: dict[str, object]) -> Generator[Run]:
+def open_wandb(
+    *,
+    project: str,
+    group: str,
+    name: str,
+    run_id: str | None,
+    config: dict[str, object],
+    entity: str | None = None,
+    must_resume: bool = False,
+) -> Generator[Run]:
     """Create or explicitly resume a W&B run and flush it on exit."""
     import wandb
 
     with wandb.init(
-        project=project, group=group, name=name, id=run_id, resume="allow" if run_id else None, config=config
+        project=project,
+        group=group,
+        name=name,
+        id=run_id,
+        entity=entity,
+        resume=("must" if must_resume else "allow") if run_id else None,
+        config=config,
     ) as run:
         instance_id = os.getenv("VASTAI_INSTANCE_ID")
         if instance_id is not None:
