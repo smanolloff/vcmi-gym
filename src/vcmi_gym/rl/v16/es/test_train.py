@@ -1,0 +1,135 @@
+import json
+import sys
+from pathlib import Path
+from typing import cast
+
+import pytest
+import torch
+from torch import Tensor, nn
+
+from vcmi_gym.rl.v16.es import train as es
+from vcmi_gym.rl.v16.gaz.evaluate import MatchOptions
+from vcmi_gym.rl.v16.gaz.inference import GNNInference
+from vcmi_gym.rl.v16.gaz.tree import SearchConfig
+from vcmi_gym.rl.v16.gnn_model import GNNModel
+
+
+def test_mirrored_gradient() -> None:
+    """Mirrored linear fitness yields the expected ascent direction and scale."""
+    center = torch.tensor([1.0, -2.0])
+    slope = torch.tensor([0.75, -0.5])
+    seen: list[Tensor] = []
+
+    def score(candidate: Tensor) -> float:
+        seen.append(candidate)
+        return slope.dot(candidate).item()
+
+    gradient, changed = es.estimate_gradient(
+        center, score, directions=3, sigma=0.1, generator=torch.Generator().manual_seed(7)
+    )
+    noise = torch.randn((3, 2), generator=torch.Generator().manual_seed(7))
+    torch.testing.assert_close(gradient, noise.T @ (noise @ slope) / 3)
+    assert changed == 3
+    for plus, minus in zip(seen[::2], seen[1::2], strict=True):
+        torch.testing.assert_close((plus + minus) / 2, center)
+
+
+def test_tied_fitness() -> None:
+    """Constant fitness yields no update signal."""
+    gradient, changed = es.estimate_gradient(
+        torch.zeros(2), lambda _: 0.5, directions=4, sigma=0.01, generator=torch.Generator().manual_seed(7)
+    )
+    assert changed == 0
+    torch.testing.assert_close(gradient, torch.zeros(2))
+
+
+class ToyModel(nn.Module):
+    """Small model with the same head boundary as the real GNN."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.trunk: nn.Linear = nn.Linear(1, 1)
+        self.policy_head: nn.Linear = nn.Linear(1, 1)
+        self.value_head: nn.Linear = nn.Linear(1, 1)
+
+
+def test_cli_trains_only_policy_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check seed pairing, the frozen opponent, and the saved checkpoint end to end without VCMI."""
+    original = cast(dict[str, Tensor], ToyModel().state_dict())
+    model_path = tmp_path / "initial.pt"
+    torch.save(original, model_path)
+    output = tmp_path / "run"
+    seeds: list[int] = []
+    candidate_weights: list[Tensor] = []
+
+    def load_model(_config: object, _edges: object, _device: str, weights: Path) -> GNNModel:
+        assert weights == model_path
+        model = ToyModel().eval()
+        model.load_state_dict(original)
+        return cast(GNNModel, cast(object, model))
+
+    def run_arena(
+        options: MatchOptions,
+        _env: dict[str, object],
+        candidate: GNNInference,
+        baseline: GNNInference | None,
+        _search: SearchConfig,
+        mode: str,
+    ) -> dict[str, object]:
+        assert mode == "greedy"
+        assert baseline is not None and candidate.model is not baseline.model
+        torch.testing.assert_close(baseline.model.state_dict(), original)
+        vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
+        candidate_weights.append(vector)
+        seeds.append(options.seed)
+        return {"win_rate": 0.0, "mean_efficiency": vector[0].item(), "moves": 8, "cutoffs": 0}
+
+    def load_config(_path: Path, _index: int, _map: str | None) -> tuple[dict[str, object], dict[str, object]]:
+        return {}, {"ignored_edges": []}
+
+    monkeypatch.setattr(es, "load_config", load_config)
+    monkeypatch.setattr(es, "load_model", load_model)
+    monkeypatch.setattr(es, "run_arena", run_arena)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "es.train",
+            "--config",
+            "config.json",
+            "--weights",
+            str(model_path),
+            "--output-dir",
+            str(output),
+            "--iterations",
+            "2",
+            "--directions",
+            "1",
+            "--seed",
+            "4",
+            "--workers",
+            "3",
+        ],
+    )
+    es.main()
+
+    assert seeds == [10, 4, 4, 7, 7, 10]
+    before, plus1, minus1, plus2, minus2, after = candidate_weights
+    torch.testing.assert_close((plus1 + minus1) / 2, before)
+    assert ((plus2 + minus2) / 2)[0].item() > before[0].item()
+    assert after[0].item() > before[0].item()
+    checkpoint = cast(dict[str, Tensor], torch.load(output / "latest.pt", weights_only=True))
+    torch.testing.assert_close(
+        torch.cat([checkpoint["policy_head.weight"].flatten(), checkpoint["policy_head.bias"]]), after
+    )
+    torch.testing.assert_close(
+        {key: value for key, value in checkpoint.items() if not key.startswith("policy_head.")},
+        {key: value for key, value in original.items() if not key.startswith("policy_head.")},
+    )
+    torch.testing.assert_close(cast(dict[str, Tensor], torch.load(model_path, weights_only=True)), original)
+    reports = [cast(dict[str, object], json.loads(line)) for line in capsys.readouterr().out.splitlines()]
+    assert [report["phase"] for report in reports] == ["before", "train", "train", "after"]
+    assert reports[1]["objective"] == "efficiency"
+    assert reports[1]["games"] == 8

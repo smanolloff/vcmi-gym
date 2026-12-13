@@ -1,0 +1,228 @@
+"""Fine-tune a pretrained v16 GNN policy head with paired Evolution Strategies."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from math import isfinite
+from pathlib import Path
+from time import perf_counter
+from typing import Literal, Protocol, cast
+
+import torch
+from torch import Tensor, nn
+
+from ..gaz.evaluate import MatchOptions, run_arena
+from ..gaz.inference import GNNInference
+from ..gaz.model import load_config, load_model
+from ..gaz.tree import SearchConfig
+
+
+class _Args(Protocol):
+    config: Path
+    weights: Path
+    output_dir: Path
+    opponent: Literal["checkpoint", "battleai"]
+    opponent_weights: Path | None
+    objective: Literal["win-rate", "efficiency"]
+    iterations: int
+    directions: int
+    games: int
+    eval_games: int
+    workers: int
+    sigma: float
+    learning_rate: float
+    device: str
+    torch_threads: int
+    inference_batch: int
+    max_moves: int
+    env_index: int
+    map: str | None
+    seed: int
+
+
+@dataclass(frozen=True)
+class Fitness:
+    """Arena measurements from the candidate's perspective."""
+
+    win_rate: float
+    mean_efficiency: float
+    moves: int
+    cutoffs: int
+
+    @classmethod
+    def from_arena(cls, stats: dict[str, object]) -> Fitness:
+        """Select the metrics used by ES from an arena summary."""
+        return cls(
+            cast(float, stats["win_rate"]),
+            cast(float, stats["mean_efficiency"]),
+            cast(int, stats["moves"]),
+            cast(int, stats["cutoffs"]),
+        )
+
+
+def estimate_gradient(
+    center: Tensor,
+    score: Callable[[Tensor], float],
+    *,
+    directions: int,
+    sigma: float,
+    generator: torch.Generator,
+) -> tuple[Tensor, int]:
+    """Estimate the ascent gradient of Gaussian-smoothed fitness using mirrored noise."""
+    gradient = torch.zeros_like(center)
+    changed = 0
+    for _ in range(directions):
+        noise = torch.randn(center.shape, dtype=center.dtype, generator=generator, device="cpu").to(center.device)
+        plus = score(center + sigma * noise)
+        minus = score(center - sigma * noise)
+        difference = plus - minus
+        changed += difference != 0.0
+        gradient.add_(noise, alpha=difference)
+    return gradient.div_(2 * sigma * directions), changed
+
+
+@torch.no_grad()
+def write_head(parameters: Sequence[nn.Parameter], vector: Tensor) -> None:
+    """Copy flat policy weights into the model, leaving all other tensors untouched."""
+    offset = 0
+    for param in parameters:
+        end = offset + param.numel()
+        param.copy_(vector[offset:end].view_as(param))
+        offset = end
+    assert offset == vector.numel(), (offset, vector.numel())
+
+
+def train(args: _Args) -> None:
+    """Optimize the policy head against a fixed opponent and report held-out results."""
+    torch.set_num_threads(args.torch_threads)
+    model_config, env_kwargs = load_config(args.config, args.env_index, args.map)
+    ignored_edges = cast(list[list[str]], env_kwargs["ignored_edges"])
+    model = load_model(model_config, ignored_edges, args.device, args.weights).requires_grad_(False)
+    candidate = GNNInference(model, args.device)
+    opponent_weights = args.opponent_weights or args.weights
+    baseline = None
+    if args.opponent == "checkpoint":
+        opponent = load_model(model_config, ignored_edges, args.device, opponent_weights)
+        baseline = GNNInference(opponent, args.device)
+    opponent_name = str(opponent_weights) if baseline is not None else "BattleAI"
+    search = SearchConfig(1, 1, 1)  # Match runner requires a config; greedy mode does not search.
+    options = MatchOptions(args.games, args.workers, args.max_moves, args.inference_batch, 0.001, 0, args.seed)
+    heldout = replace(options, games=args.eval_games, seed=args.seed + args.iterations * args.workers)
+
+    parameters = tuple(model.policy_head.parameters())
+    center = nn.Parameter(nn.utils.parameters_to_vector(parameters).detach())
+    optimizer = torch.optim.Adam([center], lr=args.learning_rate, maximize=True)
+    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+
+    def measure(match: MatchOptions) -> dict[str, object]:
+        return run_arena(match, env_kwargs, candidate, baseline, search, "greedy")
+
+    def emit(**metrics: object) -> None:
+        print(json.dumps(metrics, sort_keys=True), flush=True)
+
+    if args.eval_games:
+        emit(phase="before", opponent=opponent_name, seed=heldout.seed, **measure(heldout))
+
+    def generation(iteration: int) -> None:
+        started = perf_counter()
+        match = replace(options, seed=args.seed + (iteration - 1) * args.workers)
+        results: list[Fitness] = []
+
+        def score(weights: Tensor) -> float:
+            index = len(results)
+            if index % 2 == 0:
+                print(
+                    f"ES {iteration}/{args.iterations}: pair {index // 2 + 1}/{args.directions}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            write_head(parameters, weights)
+            stats = Fitness.from_arena(measure(match))
+            results.append(stats)
+            return stats.win_rate if args.objective == "win-rate" else stats.mean_efficiency
+
+        gradient, changed = estimate_gradient(
+            center.detach(), score, directions=args.directions, sigma=args.sigma, generator=generator
+        )
+        if changed:
+            center.grad = gradient
+            optimizer.step()  # pyright: ignore[reportUnknownMemberType]
+        write_head(parameters, center)
+        checkpoint = args.output_dir / "latest.pt"
+        temp = checkpoint.with_suffix(".tmp")
+        torch.save(model.state_dict(), temp)
+        temp.replace(checkpoint)
+        emit(
+            phase="train",
+            iteration=iteration,
+            opponent=opponent_name,
+            objective=args.objective,
+            seed=match.seed,
+            games=len(results) * match.games,
+            moves=sum(stats.moves for stats in results),
+            cutoffs=sum(stats.cutoffs for stats in results),
+            population_win_rate=sum(stats.win_rate for stats in results) / len(results),
+            population_mean_efficiency=sum(stats.mean_efficiency for stats in results) / len(results),
+            differing_pairs=changed,
+            gradient_norm=gradient.dot(gradient).sqrt().item(),
+            seconds=perf_counter() - started,
+        )
+
+    for iteration in range(1, args.iterations + 1):
+        generation(iteration)
+
+    if args.eval_games:
+        emit(phase="after", opponent=opponent_name, seed=heldout.seed, **measure(heldout))
+
+
+def main() -> None:
+    """Parse command-line options and start ES training."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True, help="v16 or legacy v15 model/battle config JSON")
+    parser.add_argument("--weights", type=Path, required=True, help="starting GNN checkpoint")
+    parser.add_argument("--output-dir", type=Path, required=True, help="new directory for latest.pt")
+    parser.add_argument("--opponent", choices=("checkpoint", "battleai"), default="checkpoint")
+    parser.add_argument("--opponent-weights", type=Path, help="frozen neural opponent; defaults to --weights")
+    parser.add_argument(
+        "--objective",
+        choices=("efficiency", "win-rate"),
+        default="efficiency",
+        help="fitness metric (default: GAZ terminal army efficiency)",
+    )
+    parser.add_argument("--iterations", type=int, default=10)
+    parser.add_argument("--directions", type=int, default=8, help="number of perturbation pairs per iteration")
+    parser.add_argument("--games", type=int, default=4, help="even battle count per candidate")
+    parser.add_argument("--eval-games", type=int, default=12, help="even held-out battle count; 0 disables evaluation")
+    parser.add_argument("--workers", type=int, default=4, help="maximum parallel battles per candidate")
+    parser.add_argument("--sigma", type=float, default=0.01, help="Gaussian noise standard deviation per weight")
+    parser.add_argument("--learning-rate", type=float, default=0.001, help="Adam step size")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--torch-threads", type=int, default=1)
+    parser.add_argument("--inference-batch", type=int, default=64)
+    parser.add_argument("--max-moves", type=int, default=0, help="decision cutoff; 0 disables it")
+    parser.add_argument("--env-index", type=int, default=0)
+    parser.add_argument("--map", help="override the configured map")
+    parser.add_argument("--seed", type=int, default=1)
+    args = cast(_Args, cast(object, parser.parse_args()))
+
+    if min(args.iterations, args.directions, args.workers, args.torch_threads, args.inference_batch, args.seed) < 1:
+        parser.error("iterations, directions, workers, torch-threads, inference-batch and seed must be positive")
+    if args.games < 2 or args.games % 2 or args.eval_games < 0 or args.eval_games % 2:
+        parser.error("games must be positive and both game counts must be even")
+    if min(args.max_moves, args.env_index) < 0:
+        parser.error("max-moves and env-index must be nonnegative")
+    if not all(isfinite(x) and x > 0 for x in (args.sigma, args.learning_rate)):
+        parser.error("sigma and learning-rate must be positive and finite")
+    if args.opponent == "battleai" and args.opponent_weights is not None:
+        parser.error("opponent-weights requires a checkpoint opponent")
+    train(args)
+
+
+if __name__ == "__main__":
+    main()
