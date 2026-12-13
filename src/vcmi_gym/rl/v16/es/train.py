@@ -16,7 +16,7 @@ import torch
 from torch import Tensor, nn
 
 from ..gaz.evaluate import MatchOptions, run_arena
-from ..gaz.inference import GNNInference
+from ..gaz.inference import GNNInference, InferenceProfile
 from ..gaz.model import load_config, load_model
 from ..gaz.tree import SearchConfig
 
@@ -38,6 +38,8 @@ class _Args(Protocol):
     device: str
     torch_threads: int
     inference_batch: int
+    batch_wait_ms: float
+    profile_inference: bool
     max_moves: int
     env_index: int
     map: str | None
@@ -110,7 +112,9 @@ def train(args: _Args) -> None:
         baseline = GNNInference(opponent, args.device)
     opponent_name = str(opponent_weights) if baseline is not None else "BattleAI"
     search = SearchConfig(1, 1, 1)  # Match runner requires a config; greedy mode does not search.
-    options = MatchOptions(args.games, args.workers, args.max_moves, args.inference_batch, 0.001, 0, args.seed)
+    options = MatchOptions(
+        args.games, args.workers, args.max_moves, args.inference_batch, args.batch_wait_ms, 0, args.seed
+    )
     heldout = replace(options, games=args.eval_games, seed=args.seed + args.iterations * args.workers)
 
     parameters = tuple(model.policy_head.parameters())
@@ -126,12 +130,39 @@ def train(args: _Args) -> None:
     def emit(**metrics: object) -> None:
         print(json.dumps(metrics, sort_keys=True), flush=True)
 
+    def start_profile() -> InferenceProfile | None:
+        profile = InferenceProfile() if args.profile_inference else None
+        candidate.profile = profile
+        if baseline is not None:
+            baseline.profile = profile
+        return profile
+
+    def forward_metrics(profile: InferenceProfile | None) -> dict[str, object]:
+        if profile is None:
+            return {}
+        is_cuda = torch.device(args.device).type == "cuda"
+        seconds = profile.cuda_forward_seconds if is_cuda else profile.forward_host_seconds
+        calls = profile.forward_calls
+        return {
+            "forward_calls": calls,
+            "forward_graphs": profile.forward_graphs,
+            "forward_seconds": seconds,
+            "mean_forward_ms": 1000 * seconds / calls if calls else None,
+            "mean_forward_batch_size": profile.forward_graphs / calls if calls else None,
+        }
+
+    def evaluate_heldout(phase: str) -> None:
+        profile = start_profile()
+        stats = measure(heldout)
+        emit(phase=phase, opponent=opponent_name, seed=heldout.seed, **stats, **forward_metrics(profile))
+
     if args.eval_games:
-        emit(phase="before", opponent=opponent_name, seed=heldout.seed, **measure(heldout))
+        evaluate_heldout("before")
 
     def generation(iteration: int) -> None:
         started = perf_counter()
         match = replace(options, seed=args.seed + (iteration - 1) * args.workers)
+        profile = start_profile()
         results: list[Fitness] = []
 
         def score(weights: Tensor) -> float:
@@ -165,6 +196,8 @@ def train(args: _Args) -> None:
             objective=args.objective,
             seed=match.seed,
             games=len(results) * match.games,
+            inference_batch=match.inference_batch,
+            batch_wait_ms=match.batch_wait_ms,
             moves=sum(stats.moves for stats in results),
             cutoffs=sum(stats.cutoffs for stats in results),
             population_win_rate=sum(stats.win_rate for stats in results) / len(results),
@@ -172,13 +205,14 @@ def train(args: _Args) -> None:
             differing_pairs=changed,
             gradient_norm=gradient.dot(gradient).sqrt().item(),
             seconds=perf_counter() - started,
+            **forward_metrics(profile),
         )
 
     for iteration in range(1, args.iterations + 1):
         generation(iteration)
 
     if args.eval_games:
-        emit(phase="after", opponent=opponent_name, seed=heldout.seed, **measure(heldout))
+        evaluate_heldout("after")
 
 
 def main() -> None:
@@ -204,7 +238,18 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=0.001, help="Adam step size")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int, default=1)
-    parser.add_argument("--inference-batch", type=int, default=64)
+    parser.add_argument(
+        "--inference-batch", type=int, default=64, help="maximum graphs per model call; 1 disables batching"
+    )
+    parser.add_argument(
+        "--batch-wait-ms",
+        type=float,
+        default=0.001,
+        help="milliseconds to wait for more requests before dispatch (default: %(default)s; 0 skips the wait)",
+    )
+    parser.add_argument(
+        "--profile-inference", action="store_true", help="report model forward counts, times and batch sizes"
+    )
     parser.add_argument("--max-moves", type=int, default=0, help="decision cutoff; 0 disables it")
     parser.add_argument("--env-index", type=int, default=0)
     parser.add_argument("--map", help="override the configured map")
@@ -219,6 +264,8 @@ def main() -> None:
         parser.error("max-moves and env-index must be nonnegative")
     if not all(isfinite(x) and x > 0 for x in (args.sigma, args.learning_rate)):
         parser.error("sigma and learning-rate must be positive and finite")
+    if not isfinite(args.batch_wait_ms) or args.batch_wait_ms < 0:
+        parser.error("batch-wait-ms must be nonnegative and finite")
     if args.opponent == "battleai" and args.opponent_weights is not None:
         parser.error("opponent-weights requires a checkpoint opponent")
     train(args)

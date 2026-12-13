@@ -17,3 +17,16 @@ python -m vcmi_gym.rl.v16.es.train \
 - Each iteration plays `2 × directions × games` battles, split evenly by side for each candidate. Candidates within an iteration use the same starting worker seeds and battle assignments. Each candidate starts fresh workers; workers can play multiple games if there are more games than workers. In that case later games start from the native reset stream, not independently reseeded starts. A new seed block is used each iteration. `--workers` parallelizes battles within one candidate, not different perturbations; this is a single-machine implementation, not the paper's distributed system.
 - The JSON `before` and `after` records evaluate the unperturbed policies against the same opponent on held-out worker seeds. The `train` records describe the perturbed population, not the saved policy. Evaluate `latest.pt` separately with `python -m vcmi_gym.rl.v16.gaz.evaluate --mode greedy` (pass the same `--config`, and `--baseline-weights` for a neural opponent) to check generalization against a different opponent.
 - `latest.pt` is a bare GNN state dict, saved after every completed iteration. Use a new output directory for each run. You can start a fresh run from `latest.pt`, but optimizer and RNG state aren't saved. For a pipeline check, try `--iterations 1 --directions 1 --games 2 --workers 2 --eval-games 0 --max-moves 4`; the cutoff makes this unsuitable for judging strength.
+
+## Tune and profile inference
+
+- `--inference-batch N` caps the number of observations in one forward pass (default: `64`). Set it to `1` for an unbatched baseline. It is a cap, not a target: the candidate and frozen neural opponent batch separately.
+- `--batch-wait-ms MS` controls how long the inference server can wait for more requests before running a batch (default: `0.001` ms). Set it to `0` to batch only requests that are already ready, or try `1` and `5` to see whether larger batches offset the extra waiting time. Compare moves per second at fixed `--workers`, `--games`, and seed.
+
+Add `--profile-inference` to include these fields in each `train`, `before`, and `after` JSON record:
+
+- `forward_calls`: actual batched GNN calls, including the frozen opponent if it is neural. Decisions with only one legal action skip inference.
+- `forward_graphs` and `mean_forward_batch_size`: total battle observations processed and observations per call.
+- `forward_seconds` and `mean_forward_ms`: total forward time and milliseconds per call. This excludes graph collation, transfers, and output readback. CUDA uses stream events, CPU uses wall time, and MPS synchronizes around the forward pass.
+
+Means are `null` when there were no forwards. To aggregate a run, sum the calls, graphs, and seconds across `train` records before dividing; don't average the per-iteration means. Use the same profiling setting across worker counts, since timing adds overhead.

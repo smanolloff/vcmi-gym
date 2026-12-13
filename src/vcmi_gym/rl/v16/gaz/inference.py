@@ -42,6 +42,8 @@ class InferenceProfile:
     forward_host_seconds: float = 0.0
     readback_seconds: float = 0.0
     cuda_forward_seconds: float = 0.0
+    forward_calls: int = 0
+    forward_graphs: int = 0
 
 
 def graph_batch(observations: Sequence[Observation], device: str | None, *, with_policy: bool = True) -> HeteroData:
@@ -85,16 +87,16 @@ class GNNInference:
                 profile.collation_seconds += transferred - started
                 profile.transfer_seconds += perf_counter() - transferred
 
-            stream = (
-                torch.cuda.current_stream(self.device)
-                if profile is not None and torch.device(self.device).type == "cuda"
-                else None
-            )
+            device_type = torch.device(self.device).type if profile is not None else None
+            stream = torch.cuda.current_stream(self.device) if device_type == "cuda" else None
             cuda_events = None
             if stream is not None:
                 cuda_events = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 cuda_events[0].record(stream)
 
+            if device_type == "mps":
+                # Exclude queued transfers from the forward interval.
+                torch.mps.synchronize()
             started = perf_counter() if profile is not None else 0.0
             logits = values = None
             if kind == "value":
@@ -107,9 +109,13 @@ class GNNInference:
 
             if cuda_events is not None:
                 cuda_events[1].record(stream)
+            if device_type == "mps":
+                torch.mps.synchronize()
             readback_started = perf_counter() if profile is not None else 0.0
             if profile is not None:
                 profile.forward_host_seconds += readback_started - started
+                profile.forward_calls += 1
+                profile.forward_graphs += len(observations)
 
             flat_logits = None if logits is None else cast(NDArray[np.float32], logits.float().cpu().numpy())
             flat_values = None if values is None else cast(NDArray[np.float32], values.cpu().numpy())

@@ -79,7 +79,14 @@ def test_cli_trains_only_policy_head(
         mode: str,
     ) -> dict[str, object]:
         assert mode == "greedy"
+        assert options.inference_batch == 3
+        assert options.batch_wait_ms == 2.5
         assert baseline is not None and candidate.model is not baseline.model
+        profile = candidate.profile
+        assert profile is not None and profile is baseline.profile
+        profile.forward_calls += len(seeds) % 2 + 1
+        profile.forward_graphs += 4
+        profile.forward_host_seconds += 0.006
         torch.testing.assert_close(baseline.model.state_dict(), original)
         vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
         candidate_weights.append(vector)
@@ -111,6 +118,11 @@ def test_cli_trains_only_policy_head(
             "4",
             "--workers",
             "3",
+            "--profile-inference",
+            "--inference-batch",
+            "3",
+            "--batch-wait-ms",
+            "2.5",
         ],
     )
     es.main()
@@ -133,3 +145,10 @@ def test_cli_trains_only_policy_head(
     assert [report["phase"] for report in reports] == ["before", "train", "train", "after"]
     assert reports[1]["objective"] == "efficiency"
     assert reports[1]["games"] == 8
+    assert reports[1]["inference_batch"] == 3
+    assert reports[1]["batch_wait_ms"] == 2.5
+    assert [report["forward_calls"] for report in reports] == [1, 3, 3, 2]
+    assert reports[1]["forward_graphs"] == 8
+    assert reports[1]["forward_seconds"] == pytest.approx(0.012)
+    assert reports[1]["mean_forward_ms"] == pytest.approx(4.0)
+    assert reports[1]["mean_forward_batch_size"] == pytest.approx(8 / 3)
