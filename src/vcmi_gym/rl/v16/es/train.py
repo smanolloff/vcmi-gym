@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
+from queue import SimpleQueue
+from random import Random
 from time import perf_counter
 from typing import Literal, Protocol, cast
 
@@ -33,6 +37,7 @@ class _Args(Protocol):
     games: int
     eval_games: int
     workers: int
+    pair_workers: int
     sigma: float
     learning_rate: float
     device: str
@@ -66,25 +71,44 @@ class Fitness:
         )
 
 
-def estimate_gradient(
-    center: Tensor,
-    score: Callable[[Tensor], float],
-    *,
-    directions: int,
-    sigma: float,
-    generator: torch.Generator,
-) -> tuple[Tensor, int]:
-    """Estimate the ascent gradient of Gaussian-smoothed fitness using mirrored noise."""
+def direction_noise(center: Tensor, seed: int) -> Tensor:
+    """Regenerate a CPU noise vector from a perturbation seed."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn(center.shape, dtype=center.dtype, generator=generator, device="cpu")
+
+
+def estimate_gradient(center: Tensor, differences: Sequence[tuple[int, float]], sigma: float) -> tuple[Tensor, int]:
+    """Reduce mirrored scores in direction order, regenerating noise from the job seeds."""
     gradient = torch.zeros_like(center)
     changed = 0
-    for _ in range(directions):
-        noise = torch.randn(center.shape, dtype=center.dtype, generator=generator, device="cpu").to(center.device)
-        plus = score(center + sigma * noise)
-        minus = score(center - sigma * noise)
-        difference = plus - minus
-        changed += difference != 0.0
-        gradient.add_(noise, alpha=difference)
-    return gradient.div_(2 * sigma * directions), changed
+    for seed, difference in differences:
+        if difference != 0.0:
+            changed += 1
+            gradient.add_(direction_noise(center, seed), alpha=difference)
+    return gradient.div_(2 * sigma * len(differences)), changed
+
+
+@dataclass(frozen=True)
+class Evaluator:
+    """Model replicas owned by one pair at a time."""
+
+    candidate: GNNInference
+    baseline: GNNInference | None
+    parameters: tuple[nn.Parameter, ...]
+
+
+def make_evaluator(candidate: GNNInference, baseline: GNNInference | None) -> Evaluator:
+    """Bind the writable policy head to an arena's models."""
+    return Evaluator(candidate, baseline, tuple(candidate.model.policy_head.parameters()))
+
+
+def start_profile(evaluator: Evaluator, enabled: bool) -> InferenceProfile | None:
+    """Use one profile for both models in an arena, independent of other arenas."""
+    profile = InferenceProfile() if enabled else None
+    evaluator.candidate.profile = profile
+    if evaluator.baseline is not None:
+        evaluator.baseline.profile = profile
+    return profile
 
 
 @torch.no_grad()
@@ -117,74 +141,85 @@ def train(args: _Args) -> None:
     )
     heldout = replace(options, games=args.eval_games, seed=args.seed + args.iterations * args.workers)
 
-    parameters = tuple(model.policy_head.parameters())
-    center = nn.Parameter(nn.utils.parameters_to_vector(parameters).detach())
+    primary = make_evaluator(candidate, baseline)
+    pair_workers = min(args.pair_workers, args.directions)
+    slots: SimpleQueue[Evaluator] = SimpleQueue()
+    slots.put(primary)
+    for _ in range(pair_workers - 1):
+        slots.put(make_evaluator(deepcopy(candidate), deepcopy(baseline)))
+
+    center = nn.Parameter(nn.utils.parameters_to_vector(primary.parameters).detach())
     optimizer = torch.optim.Adam([center], lr=args.learning_rate, maximize=True)
-    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    rng = Random(args.seed)
 
     args.output_dir.mkdir(parents=True, exist_ok=False)
 
-    def measure(match: MatchOptions) -> dict[str, object]:
-        return run_arena(match, env_kwargs, candidate, baseline, search, "greedy")
+    def measure(match: MatchOptions, evaluator: Evaluator) -> dict[str, object]:
+        return run_arena(match, env_kwargs, evaluator.candidate, evaluator.baseline, search, "greedy")
 
     def emit(**metrics: object) -> None:
         print(json.dumps(metrics, sort_keys=True), flush=True)
 
-    def start_profile() -> InferenceProfile | None:
-        profile = InferenceProfile() if args.profile_inference else None
-        candidate.profile = profile
-        if baseline is not None:
-            baseline.profile = profile
-        return profile
-
-    def forward_metrics(profile: InferenceProfile | None) -> dict[str, object]:
-        if profile is None:
+    def forward_metrics(profiles: Iterable[InferenceProfile | None]) -> dict[str, object]:
+        if not args.profile_inference:
             return {}
+        measured = [profile for profile in profiles if profile is not None]
         is_cuda = torch.device(args.device).type == "cuda"
-        seconds = profile.cuda_forward_seconds if is_cuda else profile.forward_host_seconds
-        calls = profile.forward_calls
+        seconds = sum(p.cuda_forward_seconds if is_cuda else p.forward_host_seconds for p in measured)
+        calls = sum(p.forward_calls for p in measured)
+        graphs = sum(p.forward_graphs for p in measured)
         return {
             "forward_calls": calls,
-            "forward_graphs": profile.forward_graphs,
+            "forward_graphs": graphs,
             "forward_seconds": seconds,
             "mean_forward_ms": 1000 * seconds / calls if calls else None,
-            "mean_forward_batch_size": profile.forward_graphs / calls if calls else None,
+            "mean_forward_batch_size": graphs / calls if calls else None,
         }
 
     def evaluate_heldout(phase: str) -> None:
-        profile = start_profile()
-        stats = measure(heldout)
-        emit(phase=phase, opponent=opponent_name, seed=heldout.seed, **stats, **forward_metrics(profile))
+        profile = start_profile(primary, args.profile_inference)
+        stats = measure(heldout, primary)
+        emit(phase=phase, opponent=opponent_name, seed=heldout.seed, **stats, **forward_metrics((profile,)))
 
     if args.eval_games:
         evaluate_heldout("before")
 
-    def generation(iteration: int) -> None:
+    def generation(iteration: int, executor: ThreadPoolExecutor | None) -> None:
         started = perf_counter()
         match = replace(options, seed=args.seed + (iteration - 1) * args.workers)
-        profile = start_profile()
-        results: list[Fitness] = []
+        snapshot = center.detach().to("cpu", copy=True)
+        seeds = [rng.getrandbits(63) for _ in range(args.directions)]
 
-        def score(weights: Tensor) -> float:
-            index = len(results)
-            if index % 2 == 0:
-                print(
-                    f"ES {iteration}/{args.iterations}: pair {index // 2 + 1}/{args.directions}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            write_head(parameters, weights)
-            stats = Fitness.from_arena(measure(match))
-            results.append(stats)
+        def evaluate_pair(job: tuple[int, int]) -> tuple[Fitness, Fitness, InferenceProfile | None]:
+            index, seed = job
+            evaluator = slots.get()
+            try:
+                print(f"ES {iteration}/{args.iterations}: pair {index}/{args.directions}", file=sys.stderr, flush=True)
+                profile = start_profile(evaluator, args.profile_inference)
+                delta = args.sigma * direction_noise(snapshot, seed)
+                write_head(evaluator.parameters, (snapshot + delta).to(args.device))
+                plus = Fitness.from_arena(measure(match, evaluator))
+                write_head(evaluator.parameters, (snapshot - delta).to(args.device))
+                minus = Fitness.from_arena(measure(match, evaluator))
+                return plus, minus, profile
+            finally:
+                slots.put(evaluator)
+
+        jobs = enumerate(seeds, start=1)
+        pairs = list(map(evaluate_pair, jobs) if executor is None else executor.map(evaluate_pair, jobs))
+
+        def objective(stats: Fitness) -> float:
             return stats.win_rate if args.objective == "win-rate" else stats.mean_efficiency
 
-        gradient, changed = estimate_gradient(
-            center.detach(), score, directions=args.directions, sigma=args.sigma, generator=generator
-        )
+        differences = [
+            (seed, objective(plus) - objective(minus)) for seed, (plus, minus, _) in zip(seeds, pairs, strict=True)
+        ]
+        gradient, changed = estimate_gradient(snapshot, differences, args.sigma)
         if changed:
-            center.grad = gradient
+            center.grad = gradient.to(center.device)
             optimizer.step()  # pyright: ignore[reportUnknownMemberType]
-        write_head(parameters, center)
+        write_head(primary.parameters, center)
+        results = [stats for plus, minus, _ in pairs for stats in (plus, minus)]
         checkpoint = args.output_dir / "latest.pt"
         temp = checkpoint.with_suffix(".tmp")
         torch.save(model.state_dict(), temp)
@@ -196,6 +231,8 @@ def train(args: _Args) -> None:
             objective=args.objective,
             seed=match.seed,
             games=len(results) * match.games,
+            pair_workers=pair_workers,
+            workers_per_candidate=match.workers,
             inference_batch=match.inference_batch,
             batch_wait_ms=match.batch_wait_ms,
             moves=sum(stats.moves for stats in results),
@@ -205,11 +242,16 @@ def train(args: _Args) -> None:
             differing_pairs=changed,
             gradient_norm=gradient.dot(gradient).sqrt().item(),
             seconds=perf_counter() - started,
-            **forward_metrics(profile),
+            **forward_metrics(profile for _, _, profile in pairs),
         )
 
-    for iteration in range(1, args.iterations + 1):
-        generation(iteration)
+    executor = ThreadPoolExecutor(max_workers=pair_workers, thread_name_prefix="es-pair") if pair_workers > 1 else None
+    try:
+        for iteration in range(1, args.iterations + 1):
+            generation(iteration, executor)
+    finally:
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
 
     if args.eval_games:
         evaluate_heldout("after")
@@ -234,6 +276,7 @@ def main() -> None:
     parser.add_argument("--games", type=int, default=4, help="even battle count per candidate")
     parser.add_argument("--eval-games", type=int, default=12, help="even held-out battle count; 0 disables evaluation")
     parser.add_argument("--workers", type=int, default=4, help="maximum parallel battles per candidate")
+    parser.add_argument("--pair-workers", type=int, default=1, help="maximum perturbation pairs evaluated concurrently")
     parser.add_argument("--sigma", type=float, default=0.01, help="Gaussian noise standard deviation per weight")
     parser.add_argument("--learning-rate", type=float, default=0.001, help="Adam step size")
     parser.add_argument("--device", default="cpu")
@@ -258,6 +301,8 @@ def main() -> None:
 
     if min(args.iterations, args.directions, args.workers, args.torch_threads, args.inference_batch, args.seed) < 1:
         parser.error("iterations, directions, workers, torch-threads, inference-batch and seed must be positive")
+    if args.pair_workers < 1:
+        parser.error("pair-workers must be positive")
     if args.games < 2 or args.games % 2 or args.eval_games < 0 or args.eval_games % 2:
         parser.error("games must be positive and both game counts must be even")
     if min(args.max_moves, args.env_index) < 0:

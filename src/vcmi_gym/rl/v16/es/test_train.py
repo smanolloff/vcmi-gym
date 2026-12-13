@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from threading import Barrier, Lock
 from typing import cast
 
 import pytest
@@ -18,27 +19,18 @@ def test_mirrored_gradient() -> None:
     """Mirrored linear fitness yields the expected ascent direction and scale."""
     center = torch.tensor([1.0, -2.0])
     slope = torch.tensor([0.75, -0.5])
-    seen: list[Tensor] = []
-
-    def score(candidate: Tensor) -> float:
-        seen.append(candidate)
-        return slope.dot(candidate).item()
-
-    gradient, changed = es.estimate_gradient(
-        center, score, directions=3, sigma=0.1, generator=torch.Generator().manual_seed(7)
-    )
-    noise = torch.randn((3, 2), generator=torch.Generator().manual_seed(7))
+    seeds = [7, 8, 9]
+    noise = torch.stack([es.direction_noise(center, seed) for seed in seeds])
+    differences = (center + 0.1 * noise) @ slope - (center - 0.1 * noise) @ slope
+    scores = [float(difference.item()) for difference in differences]
+    gradient, changed = es.estimate_gradient(center, list(zip(seeds, scores, strict=True)), 0.1)
     torch.testing.assert_close(gradient, noise.T @ (noise @ slope) / 3)
     assert changed == 3
-    for plus, minus in zip(seen[::2], seen[1::2], strict=True):
-        torch.testing.assert_close((plus + minus) / 2, center)
 
 
 def test_tied_fitness() -> None:
     """Constant fitness yields no update signal."""
-    gradient, changed = es.estimate_gradient(
-        torch.zeros(2), lambda _: 0.5, directions=4, sigma=0.01, generator=torch.Generator().manual_seed(7)
-    )
+    gradient, changed = es.estimate_gradient(torch.zeros(2), [(7, 0.0), (8, 0.0)], 0.01)
     assert changed == 0
     torch.testing.assert_close(gradient, torch.zeros(2))
 
@@ -152,3 +144,79 @@ def test_cli_trains_only_policy_head(
     assert reports[1]["forward_seconds"] == pytest.approx(0.012)
     assert reports[1]["mean_forward_ms"] == pytest.approx(4.0)
     assert reports[1]["mean_forward_batch_size"] == pytest.approx(8 / 3)
+
+
+def test_concurrent_pairs_match_serial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run two pairs simultaneously with independent models and the same update as serial ES."""
+    original = cast(dict[str, Tensor], ToyModel().state_dict())
+    barrier = Barrier(2, timeout=5)
+    lock = Lock()
+    seen: dict[int, list[tuple[int, Tensor]]] = {}
+    parallel = False
+
+    def load_model(_config: object, _edges: object, _device: str, _weights: Path) -> GNNModel:
+        model = ToyModel().eval()
+        model.load_state_dict(original)
+        return cast(GNNModel, cast(object, model))
+
+    def load_config(_path: Path, _index: int, _map: str | None) -> tuple[dict[str, object], dict[str, object]]:
+        return {}, {"ignored_edges": []}
+
+    def run_arena(
+        options: MatchOptions,
+        _env: dict[str, object],
+        candidate: GNNInference,
+        baseline: GNNInference | None,
+        _search: SearchConfig,
+        _mode: str,
+    ) -> dict[str, object]:
+        assert baseline is not None
+        torch.testing.assert_close(baseline.model.state_dict(), original)
+        vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
+        with lock:
+            calls = seen.setdefault(id(candidate.model), [])
+            calls.append((options.seed, vector))
+            first = len(calls) == 1
+        if parallel and first:
+            barrier.wait()
+        return {"win_rate": 0.0, "mean_efficiency": vector[0].item(), "moves": 8, "cutoffs": 0}
+
+    monkeypatch.setattr(es, "load_config", load_config)
+    monkeypatch.setattr(es, "load_model", load_model)
+    monkeypatch.setattr(es, "run_arena", run_arena)
+    checkpoints: list[dict[str, Tensor]] = []
+    for workers in (1, 2):
+        parallel = workers == 2
+        seen.clear()
+        output = tmp_path / str(workers)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "es.train",
+                "--config",
+                "config.json",
+                "--weights",
+                "initial.pt",
+                "--output-dir",
+                str(output),
+                "--iterations",
+                "1",
+                "--directions",
+                "2",
+                "--eval-games",
+                "0",
+                "--pair-workers",
+                str(workers),
+            ],
+        )
+        es.main()
+        checkpoints.append(cast(dict[str, Tensor], torch.load(output / "latest.pt", weights_only=True)))
+
+    assert len(seen) == 2
+    for calls in seen.values():
+        (plus_seed, plus), (minus_seed, minus) = calls
+        assert plus_seed == minus_seed == 1
+        initial = torch.cat([original["policy_head.weight"].flatten(), original["policy_head.bias"]])
+        torch.testing.assert_close((plus + minus) / 2, initial)
+    torch.testing.assert_close(checkpoints[0], checkpoints[1], rtol=0, atol=0)
