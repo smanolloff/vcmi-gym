@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from threading import Thread
 from typing import cast
 from urllib.error import HTTPError
@@ -80,7 +81,9 @@ def test_http_worker_joins_and_replaces_lost_worker() -> None:
         pytest.skip(f"loopback bind unavailable: {exc}")
 
 
-def test_worker_retries_truncated_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_retries_truncated_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Recover when the first response ends before its declared Content-Length."""
     checkpoint = b"checkpoint contents"
     requests = 0
@@ -101,14 +104,23 @@ def test_worker_retries_truncated_checkpoint(monkeypatch: pytest.MonkeyPatch) ->
         pass
 
     monkeypatch.setattr(worker, "sleep", no_wait)
+    clock = count()
+    monkeypatch.setattr(worker, "perf_counter", clock.__next__)
     try:
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             host, port = cast(tuple[str, int], server.server_address)
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                assert Client(f"http://{host}:{port}", "test-token").request("/weights", attempts=2) == checkpoint
+                client = Client(f"http://{host}:{port}", "test-token")
+                assert client.request("/weights", attempts=2, progress_interval=1) == checkpoint
                 assert requests == 2
+                stderr = capsys.readouterr().err
+                assert "requesting /weights" in stderr
+                assert f"downloading /weights: 5 / {len(checkpoint)} bytes" in stderr
+                assert "retrying (2/2)" in stderr
+                assert f"downloaded /weights: {len(checkpoint)} bytes" in stderr
+                assert "test-token" not in stderr
             finally:
                 server.shutdown()
                 thread.join()

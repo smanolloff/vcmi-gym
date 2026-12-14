@@ -6,12 +6,14 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Iterator
 from dataclasses import asdict, replace
 from http.client import HTTPResponse, IncompleteRead
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import sleep
+from time import perf_counter, sleep, strftime
 from typing import Protocol, TypedDict, cast, override
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -54,6 +56,32 @@ class _Args(Protocol):
     server: str
     device: str
     torch_threads: int
+    progress_interval: float
+
+
+def log(message: str) -> None:
+    """Keep worker progress visible even when stderr is redirected."""
+    print(f"[{strftime('%H:%M:%S')}] ES worker: {message}", file=sys.stderr, flush=True)
+
+
+def read_download(response: HTTPResponse, path: str, interval: float) -> bytes:
+    """Report bytes as they arrive, without treating a short body as success."""
+    length = response.getheader("Content-Length")
+    expected = int(length) if length is not None else None
+    started = perf_counter()
+    next_report = started + interval
+    received = bytearray()
+    while chunk := response.read(64 * 1024):
+        received.extend(chunk)
+        now = perf_counter()
+        if interval and now >= next_report:
+            total = f" / {expected:,}" if expected is not None else ""
+            log(f"downloading {path}: {len(received):,}{total} bytes ({now - started:.1f}s)")
+            next_report = now + interval
+    if expected is not None and len(received) < expected:
+        raise IncompleteRead(bytes(received), expected - len(received))
+    log(f"downloaded {path}: {len(received):,} bytes in {perf_counter() - started:.1f}s")
+    return bytes(received)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -79,8 +107,12 @@ class Client:
         self.token: str = token
         self._opener: OpenerDirector = build_opener(_NoRedirect())
 
-    def request(self, path: str, body: object = None, *, attempts: int = 5) -> bytes:
-        """Retry transient failures and truncated responses, not rejected requests."""
+    def request(
+        self, path: str, body: object = None, *, attempts: int = 5, progress_interval: float | None = None
+    ) -> bytes:
+        """Retry transient failures and optionally report a download's progress."""
+        if progress_interval is not None:
+            log(f"requesting {path}")
         data = None if body is None else json_bytes(body)
         request = Request(
             self.server + path,
@@ -93,19 +125,17 @@ class Client:
         for attempt in range(attempts):
             try:
                 with cast(HTTPResponse, self._opener.open(request, timeout=15)) as response:
+                    if progress_interval is not None:
+                        return read_download(response, path, progress_interval)
                     return response.read()
             except HTTPError as exc:
                 if exc.code not in (502, 503, 504) or attempt + 1 == attempts:
                     raise
+                log(f"{path}: HTTP {exc.code}, retrying ({attempt + 2}/{attempts})")
             except (URLError, OSError, IncompleteRead) as exc:
                 if attempt + 1 == attempts:
                     raise
-                if isinstance(exc, IncompleteRead):
-                    print(
-                        f"ES worker: incomplete {path} response, retrying ({attempt + 2}/{attempts})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                log(f"{path}: {exc}, retrying ({attempt + 2}/{attempts})")
             sleep(1)
         raise AssertionError(attempts)
 
@@ -121,25 +151,27 @@ def heartbeat(client: Client, job: Job, stop: Event, lost: Event, interval: floa
                 return
             if exc.code not in (502, 503, 504):
                 lost.set()
-                print(f"ES worker heartbeat rejected: {exc}", file=sys.stderr, flush=True)
+                log(f"heartbeat rejected: {exc}")
                 return
         except (URLError, OSError, IncompleteRead):
             # The next heartbeat can succeed before the coordinator's lease expires.
             continue
 
 
-def work(client: Client, device: str, torch_threads: int, cache: Path) -> None:
+def work(client: Client, device: str, torch_threads: int, cache: Path, *, progress_interval: float = 10) -> None:
     """Load immutable artifacts once, then pull jobs and cache one head per generation."""
+    log(f"connecting to {client.server} (device {device})")
     torch.set_num_threads(torch_threads)
-    manifest = cast(_Manifest, json.loads(client.request("/manifest")))
+    manifest = cast(_Manifest, json.loads(client.request("/manifest", progress_interval=progress_interval)))
     if manifest["protocol"] != 1 or manifest["torch_version"] != str(torch.__version__).split("+", 1)[0]:
         raise ValueError(
             f"coordinator requires protocol 1 and matching PyTorch (coordinator: {manifest['torch_version']})"
         )
     config = cache / "config.json"
-    config.write_bytes(client.request("/config"))
+    config.write_bytes(client.request("/config", progress_interval=progress_interval))
     weights = cache / "weights.pt"
-    weights.write_bytes(client.request("/weights"))
+    weights.write_bytes(client.request("/weights", progress_interval=progress_interval))
+    log(f"loading candidate model on {device}")
     model_config, env = load_config(config, manifest["env_index"], manifest["map"])
     edges = cast(list[list[str]], env["ignored_edges"])
     model = load_model(model_config, edges, device, weights).requires_grad_(False)
@@ -148,47 +180,79 @@ def work(client: Client, device: str, torch_threads: int, cache: Path) -> None:
         opponent_path = weights
         if manifest["opponent"] == "separate":
             opponent_path = cache / "opponent.pt"
-            opponent_path.write_bytes(client.request("/opponent"))
+            opponent_path.write_bytes(client.request("/opponent", progress_interval=progress_interval))
+        log(f"loading frozen opponent on {device}")
         baseline = GNNInference(load_model(model_config, edges, device, opponent_path), device)
     evaluator = make_evaluator(GNNInference(model, device), baseline)
     search = SearchConfig(1, 1, 1)
-    options = MatchOptions(**manifest["match"])
+    options = replace(MatchOptions(**manifest["match"]), progress_interval=progress_interval)
     generation = 0
     head: Tensor | None = None
-    print(f"ES worker connected on {device}", file=sys.stderr, flush=True)
+    log(f"models ready; requesting work ({options.games} games per candidate, up to {options.workers} battle workers)")
+    idle_since: float | None = None
+    next_idle_report = 0.0
 
     while True:
         response = cast(dict[str, object], json.loads(client.request("/claim", {})))
         if response["done"]:
+            log("coordinator finished; exiting")
             return
         if response["job"] is None:
+            now = perf_counter()
+            if idle_since is None:
+                idle_since = now
+                next_idle_report = now + progress_interval
+                log("no pair available; waiting for work")
+            elif progress_interval and now >= next_idle_report:
+                log(f"still waiting for work ({now - idle_since:.0f}s)")
+                next_idle_report = now + progress_interval
             sleep(0.5)
             continue
+        idle_since = None
         job = Job(**cast(JobData, response["job"]))
+        label = f"generation {job.generation}, pair {job.index + 1}"
+        log(f"claimed {label}")
+        pair_started = perf_counter()
         stop, lost = Event(), Event()
         renewal = Thread(target=heartbeat, args=(client, job, stop, lost, manifest["lease_seconds"] / 3), daemon=True)
         renewal.start()
         try:
             if generation != job.generation:
-                snapshot = cast(dict[str, list[float]], json.loads(client.request(f"/head/{job.generation}")))
+                payload = client.request(f"/head/{job.generation}", progress_interval=progress_interval)
+                snapshot = cast(dict[str, list[float]], json.loads(payload))
                 head = torch.tensor(snapshot["weights"], dtype=evaluator.parameters[0].dtype, device="cpu")
                 generation = job.generation
             assert head is not None, job
             match = replace(options, seed=job.battle_seed)
 
-            def measure(match: MatchOptions = match) -> dict[str, object]:
-                return run_arena(match, env, evaluator.candidate, evaluator.baseline, search, "greedy")
+            signs = iter(("+noise", "-noise"))
 
-            print(f"ES worker generation {job.generation}, pair {job.index + 1}", file=sys.stderr, flush=True)
+            def measure(
+                match: MatchOptions = match, label: str = label, signs: Iterator[str] = signs
+            ) -> dict[str, object]:
+                stage = f"{label}, {next(signs)}"
+                log(f"{stage}: starting battles")
+                return run_arena(
+                    match, env, evaluator.candidate, evaluator.baseline, search, "greedy", prefix=f"{stage}: "
+                )
+
             result = score_pair(
                 evaluator, head, job.seed, manifest["sigma"], measure, profile_inference=manifest["profile_inference"]
             )
-            if not lost.is_set():
+            if lost.is_set():
+                log(f"discarded {label}: lease lost")
+            else:
+                log(f"submitting {label}")
                 client.request("/complete", {"job": asdict(job), "result": asdict(result)})
+                log(
+                    f"accepted {label} in {perf_counter() - pair_started:.1f}s "
+                    f"(efficiency: +noise {result.plus.mean_efficiency:+.3f}, "
+                    f"-noise {result.minus.mean_efficiency:+.3f})"
+                )
         except HTTPError as exc:
             if exc.code != 409 and not (exc.code == 404 and generation != job.generation):
                 raise
-            print(f"ES worker discarded stale pair {job.index + 1} of generation {job.generation}", file=sys.stderr)
+            log(f"discarded {label}: lease no longer active")
         finally:
             stop.set()
             renewal.join()
@@ -200,14 +264,28 @@ def main() -> None:
     parser.add_argument("--server", required=True, help="HTTPS or SSH-tunneled coordinator URL")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int, default=1)
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=10,
+        help="seconds between worker progress messages (default: 10; 0 shows only stage changes)",
+    )
     args = cast(_Args, cast(object, parser.parse_args()))
     if args.torch_threads < 1:
         parser.error("torch-threads must be positive")
+    if not isfinite(args.progress_interval) or args.progress_interval < 0:
+        parser.error("progress-interval must be nonnegative and finite")
     token = os.environ.get("VCMI_ES_TOKEN")
     if not token:
         parser.error("set VCMI_ES_TOKEN to the coordinator's token")
     with TemporaryDirectory(prefix="vcmi-es-worker-") as cache:
-        work(Client(args.server, token), args.device, args.torch_threads, Path(cache))
+        work(
+            Client(args.server, token),
+            args.device,
+            args.torch_threads,
+            Path(cache),
+            progress_interval=args.progress_interval,
+        )
 
 
 if __name__ == "__main__":
