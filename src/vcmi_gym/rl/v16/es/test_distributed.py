@@ -1,10 +1,13 @@
 import json
 from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from typing import cast
 from urllib.error import HTTPError
 
 import pytest
 
+from vcmi_gym.rl.v16.es import worker
 from vcmi_gym.rl.v16.es.distributed import Job, JobData, PairQueue, serve
 from vcmi_gym.rl.v16.es.worker import Client
 
@@ -45,13 +48,16 @@ def test_http_worker_joins_and_replaces_lost_worker() -> None:
     def decode(payload: dict[str, object]) -> int:
         return cast(int, payload["score"])
 
+    checkpoint = bytes(range(256)) * 1024
     try:
-        with serve(("127.0.0.1", 0), "test-token", queue, {"/manifest": b"{}"}, decode) as (host, port):
+        artifacts = {"/manifest": b"{}", "/weights": checkpoint}
+        with serve(("127.0.0.1", 0), "test-token", queue, artifacts, decode) as (host, port):
             url = f"http://{host}:{port}"
             first = Client(url, "test-token")
             with pytest.raises(HTTPError, match="401"):
                 Client(url, "wrong-token").request("/manifest")
             assert first.request("/manifest") == b"{}"
+            assert first.request("/weights") == checkpoint
             queue.publish(1, 3, [5], b"frozen head")
             claim = cast(dict[str, JobData], json.loads(first.request("/claim", {})))
             original = Job(**claim["job"])
@@ -70,5 +76,41 @@ def test_http_worker_joins_and_replaces_lost_worker() -> None:
             assert queue.results() == [(7, True)]
             queue.finish()
             assert json.loads(replacement.request("/claim", {})) == {"job": None, "done": True}
+    except PermissionError as exc:
+        pytest.skip(f"loopback bind unavailable: {exc}")
+
+
+def test_worker_retries_truncated_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recover when the first response ends before its declared Content-Length."""
+    checkpoint = b"checkpoint contents"
+    requests = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        """Send a deliberately truncated first response."""
+
+        def do_GET(self) -> None:
+            """Close after writing only part of the checkpoint on the first attempt."""
+            nonlocal requests
+            requests += 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(checkpoint)))
+            self.end_headers()
+            self.wfile.write(checkpoint[:5] if requests == 1 else checkpoint)
+
+    def no_wait(_seconds: float) -> None:
+        pass
+
+    monkeypatch.setattr(worker, "sleep", no_wait)
+    try:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            host, port = cast(tuple[str, int], server.server_address)
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                assert Client(f"http://{host}:{port}", "test-token").request("/weights", attempts=2) == checkpoint
+                assert requests == 2
+            finally:
+                server.shutdown()
+                thread.join()
     except PermissionError as exc:
         pytest.skip(f"loopback bind unavailable: {exc}")

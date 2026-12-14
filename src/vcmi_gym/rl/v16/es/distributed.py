@@ -150,7 +150,10 @@ def serve[Result](
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            # Each socket write has a deadline; don't apply one deadline to the entire checkpoint.
+            chunk_size = 64 * 1024
+            for offset in range(0, len(body), chunk_size):
+                self.wfile.write(body[offset : offset + chunk_size])
 
         def authenticated(self) -> bool:
             """Reject requests without the shared run token."""

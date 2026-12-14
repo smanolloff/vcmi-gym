@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from dataclasses import asdict, replace
-from http.client import HTTPResponse
+from http.client import HTTPResponse, IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -80,7 +80,7 @@ class Client:
         self._opener: OpenerDirector = build_opener(_NoRedirect())
 
     def request(self, path: str, body: object = None, *, attempts: int = 5) -> bytes:
-        """Retry temporary connection and gateway failures, not rejected requests."""
+        """Retry transient failures and truncated responses, not rejected requests."""
         data = None if body is None else json_bytes(body)
         request = Request(
             self.server + path,
@@ -97,9 +97,15 @@ class Client:
             except HTTPError as exc:
                 if exc.code not in (502, 503, 504) or attempt + 1 == attempts:
                     raise
-            except (URLError, OSError):
+            except (URLError, OSError, IncompleteRead) as exc:
                 if attempt + 1 == attempts:
                     raise
+                if isinstance(exc, IncompleteRead):
+                    print(
+                        f"ES worker: incomplete {path} response, retrying ({attempt + 2}/{attempts})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             sleep(1)
         raise AssertionError(attempts)
 
@@ -117,7 +123,7 @@ def heartbeat(client: Client, job: Job, stop: Event, lost: Event, interval: floa
                 lost.set()
                 print(f"ES worker heartbeat rejected: {exc}", file=sys.stderr, flush=True)
                 return
-        except (URLError, OSError):
+        except (URLError, OSError, IncompleteRead):
             # The next heartbeat can succeed before the coordinator's lease expires.
             continue
 
