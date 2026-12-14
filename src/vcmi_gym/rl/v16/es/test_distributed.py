@@ -1,7 +1,9 @@
 import json
 from dataclasses import asdict
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
+from pathlib import Path
 from threading import Thread
 from typing import cast
 from urllib.error import HTTPError
@@ -79,6 +81,51 @@ def test_http_worker_joins_and_replaces_lost_worker() -> None:
             assert json.loads(replacement.request("/claim", {})) == {"job": None, "done": True}
     except PermissionError as exc:
         pytest.skip(f"loopback bind unavailable: {exc}")
+
+
+def test_worker_reuses_verified_checkpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a matching local file or persistent cache; fetch again if the cache is corrupt."""
+    payload = b"checkpoint contents"
+    digest = sha256(payload).hexdigest()
+    supplied = tmp_path / "supplied.pt"
+    supplied.write_bytes(payload)
+    cache = tmp_path / "cache"
+    requests: list[str] = []
+    client = Client("http://localhost:8765", "test-token")
+
+    def request(endpoint: str, *, progress_interval: float) -> bytes:
+        assert progress_interval == 0
+        requests.append(endpoint)
+        return payload
+
+    monkeypatch.setattr(client, "request", request)
+    resolve = worker.checkpoint_file
+    assert resolve(client, "/weights", digest, tmp_path, cache, (supplied,), progress_interval=0) == supplied
+    assert not requests
+    supplied.write_bytes(b"not the right model")
+    cached = resolve(client, "/weights", digest, tmp_path, cache, (supplied,), progress_interval=0)
+    assert cached == cache / f"{digest}.pt" and cached.read_bytes() == payload
+    assert supplied.read_bytes() == b"not the right model"
+    assert resolve(client, "/opponent", digest, tmp_path, cache, (), progress_interval=0) == cached
+    assert requests == ["/weights"]
+    cached.write_bytes(b"corrupt cache")
+    assert resolve(client, "/weights", digest, tmp_path, cache, (), progress_interval=0).read_bytes() == payload
+    assert requests == ["/weights", "/weights"]
+
+
+def test_worker_rejects_bad_checkpoint_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A response with the wrong checksum cannot enter the cache."""
+    client = Client("http://localhost:8765", "test-token")
+
+    def request(_endpoint: str, *, progress_interval: float) -> bytes:
+        assert progress_interval == 0
+        return b"bad bytes"
+
+    monkeypatch.setattr(client, "request", request)
+    digest = sha256(b"checkpoint contents").hexdigest()
+    with pytest.raises(ValueError, match="downloaded checkpoint checksum mismatch"):
+        worker.checkpoint_file(client, "/weights", digest, tmp_path, None, (), progress_interval=0)
+    assert not list(tmp_path.iterdir())
 
 
 def test_worker_retries_truncated_checkpoint(

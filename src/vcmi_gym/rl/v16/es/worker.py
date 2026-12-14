@@ -6,15 +6,17 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, replace
+from hashlib import file_digest, sha256
 from http.client import HTTPResponse, IncompleteRead
 from math import isfinite
 from pathlib import Path
+from re import fullmatch
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import perf_counter, sleep, strftime
-from typing import Protocol, TypedDict, cast, override
+from typing import NotRequired, Protocol, TypedDict, cast, override
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
@@ -50,6 +52,7 @@ class _Manifest(TypedDict):
     profile_inference: bool
     lease_seconds: float
     opponent: str
+    checkpoint_sha256: NotRequired[dict[str, str]]
 
 
 class _Args(Protocol):
@@ -57,6 +60,9 @@ class _Args(Protocol):
     device: str
     torch_threads: int
     progress_interval: float
+    cache_dir: Path | None
+    weights: Path | None
+    opponent_weights: Path | None
 
 
 def log(message: str) -> None:
@@ -158,7 +164,55 @@ def heartbeat(client: Client, job: Job, stop: Event, lost: Event, interval: floa
             continue
 
 
-def work(client: Client, device: str, torch_threads: int, cache: Path, *, progress_interval: float = 10) -> None:
+def checkpoint_file(
+    client: Client,
+    endpoint: str,
+    digest: str | None,
+    scratch: Path,
+    cache: Path | None,
+    local_paths: Sequence[Path | None],
+    *,
+    progress_interval: float,
+) -> Path:
+    """Reuse a verified checkpoint, or verify and atomically cache a download."""
+    if digest is None:
+        # Older coordinators cannot authenticate a local file by content.
+        destination = scratch / f"{endpoint.removeprefix('/')}.pt"
+        destination.write_bytes(client.request(endpoint, progress_interval=progress_interval))
+        return destination
+    if fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise ValueError(f"invalid checkpoint checksum for {endpoint}")
+    destination = (cache if cache is not None else scratch) / f"{digest}.pt"
+    for path in dict.fromkeys((*local_paths, destination)):
+        if path is not None and path.is_file():
+            with path.open("rb") as file:
+                matches = file_digest(file, "sha256").hexdigest() == digest
+            if matches:
+                log(f"using local {endpoint}: {path} (SHA-256 verified)")
+                return path
+            log(f"ignoring local {endpoint}: {path} (checksum mismatch)")
+    payload = client.request(endpoint, progress_interval=progress_interval)
+    if sha256(payload).hexdigest() != digest:
+        raise ValueError(f"downloaded checkpoint checksum mismatch for {endpoint}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as temp:
+        temporary = Path(temp) / "checkpoint.pt"
+        temporary.write_bytes(payload)
+        temporary.replace(destination)
+    return destination
+
+
+def work(
+    client: Client,
+    device: str,
+    torch_threads: int,
+    scratch: Path,
+    *,
+    progress_interval: float = 10,
+    cache_dir: Path | None = None,
+    local_weights: Path | None = None,
+    local_opponent: Path | None = None,
+) -> None:
     """Load immutable artifacts once, then pull jobs and cache one head per generation."""
     log(f"connecting to {client.server} (device {device})")
     torch.set_num_threads(torch_threads)
@@ -167,10 +221,18 @@ def work(client: Client, device: str, torch_threads: int, cache: Path, *, progre
         raise ValueError(
             f"coordinator requires protocol 1 and matching PyTorch (coordinator: {manifest['torch_version']})"
         )
-    config = cache / "config.json"
+    config = scratch / "config.json"
     config.write_bytes(client.request("/config", progress_interval=progress_interval))
-    weights = cache / "weights.pt"
-    weights.write_bytes(client.request("/weights", progress_interval=progress_interval))
+    checksums = manifest.get("checkpoint_sha256", {})
+    weights = checkpoint_file(
+        client,
+        "/weights",
+        checksums.get("/weights"),
+        scratch,
+        cache_dir,
+        (local_weights, local_opponent),
+        progress_interval=progress_interval,
+    )
     log(f"loading candidate model on {device}")
     model_config, env = load_config(config, manifest["env_index"], manifest["map"])
     edges = cast(list[list[str]], env["ignored_edges"])
@@ -179,8 +241,15 @@ def work(client: Client, device: str, torch_threads: int, cache: Path, *, progre
     if manifest["opponent"] != "battleai":
         opponent_path = weights
         if manifest["opponent"] == "separate":
-            opponent_path = cache / "opponent.pt"
-            opponent_path.write_bytes(client.request("/opponent", progress_interval=progress_interval))
+            opponent_path = checkpoint_file(
+                client,
+                "/opponent",
+                checksums.get("/opponent"),
+                scratch,
+                cache_dir,
+                (local_opponent, local_weights, weights),
+                progress_interval=progress_interval,
+            )
         log(f"loading frozen opponent on {device}")
         baseline = GNNInference(load_model(model_config, edges, device, opponent_path), device)
     evaluator = make_evaluator(GNNInference(model, device), baseline)
@@ -265,6 +334,11 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--torch-threads", type=int, default=1)
     parser.add_argument(
+        "--weights", type=Path, help="reuse a local checkpoint if it matches the coordinator's checksum"
+    )
+    parser.add_argument("--opponent-weights", type=Path, help="reuse a matching local frozen-opponent checkpoint")
+    parser.add_argument("--cache-dir", type=Path, help="keep verified checkpoint downloads for future worker startups")
+    parser.add_argument(
         "--progress-interval",
         type=float,
         default=10,
@@ -278,13 +352,16 @@ def main() -> None:
     token = os.environ.get("VCMI_ES_TOKEN")
     if not token:
         parser.error("set VCMI_ES_TOKEN to the coordinator's token")
-    with TemporaryDirectory(prefix="vcmi-es-worker-") as cache:
+    with TemporaryDirectory(prefix="vcmi-es-worker-") as scratch:
         work(
             Client(args.server, token),
             args.device,
             args.torch_threads,
-            Path(cache),
+            Path(scratch),
             progress_interval=args.progress_interval,
+            cache_dir=args.cache_dir,
+            local_weights=args.weights,
+            local_opponent=args.opponent_weights,
         )
 
 

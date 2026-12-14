@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from io import BytesIO
 from itertools import count
 from math import isfinite
@@ -365,12 +366,15 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             torch.save(resume["model"], buffer)
             worker_weights = buffer.getvalue()
         artifacts = {
-            "/manifest": json_bytes(manifest),
             "/config": args.config.read_bytes(),
             "/weights": worker_weights,
         }
         if manifest["opponent"] == "separate":
             artifacts["/opponent"] = opponent_weights.read_bytes()
+        manifest["checkpoint_sha256"] = {
+            endpoint: sha256(content).hexdigest() for endpoint, content in artifacts.items() if endpoint != "/config"
+        }
+        artifacts["/manifest"] = json_bytes(manifest)
         server = serve(args.listen, token, queue, artifacts, PairResult.from_wire)
 
     def generation(iteration: int, executor: ThreadPoolExecutor | None) -> None:

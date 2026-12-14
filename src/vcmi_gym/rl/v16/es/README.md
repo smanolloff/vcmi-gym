@@ -50,11 +50,24 @@ ssh -fNT -o ExitOnForwardFailure=yes \
 python -m vcmi_gym.rl.v16.es.worker --server http://127.0.0.1:8765 --device cuda
 ```
 
-- Each worker command evaluates one pair at a time, using its own device. `--workers`, `--games`, and the other arena settings come from the coordinator so battle assignments match regardless of which machine claims the job. The worker downloads the config and initial checkpoints once and downloads only the policy-head vector once per generation it works on. Per-pair messages contain seeds, lease IDs, and scalar result metrics. No shared filesystem is required.
+- Each worker command evaluates one pair at a time, using its own device. `--workers`, `--games`, and the other arena settings come from the coordinator so battle assignments match regardless of which machine claims the job. The worker downloads the config at startup and uses either matching local checkpoints or downloads the checkpoints. It downloads only the policy-head vector once per generation it works on. Per-pair messages contain seeds, lease IDs, and scalar result metrics. No shared filesystem is required.
 - Workers report download progress and retries, model loading, idle waits, battle progress, and result submission on stderr. The worker's `--progress-interval` defaults to 10 seconds; use `--progress-interval 2` for faster updates or `0` for stage changes only.
 - Workers can join while a generation is in progress. They take unclaimed pairs if available or wait for the next generation. The coordinator waits for every pair before updating, and `remote_pairs` in the `train` record counts results accepted from remote workers. Use more directions than the total number of evaluators to keep late joiners and faster machines busy; that also increases the battles per generation.
 - Stop or kill a worker when you no longer want to rent it. Work becomes available again if it stops renewing its lease (`--lease-seconds`, default `30`). The coordinator rejects late or duplicate results. `--pair-workers 0` runs a coordinator with no local training evaluator; without any connected worker, it waits. Held-out matches, if enabled, still run on the coordinator.
 - The queue and leases are in memory. If the coordinator stops, resume from `trainer.pt` and reconnect workers as needed; the unfinished generation is replayed. Workers are trusted: the token authorizes them to download the checkpoints, claim work, and submit results. The handshake checks the PyTorch version; you are responsible for keeping VCMI assets and runtime settings compatible across machines.
+
+### Reuse checkpoints on a worker
+
+If the worker already has the checkpoint, pass its local path. Set `--cache-dir` to retain verified downloads on that machine for future worker startups:
+
+```sh
+python -m vcmi_gym.rl.v16.es.worker \
+  --server http://127.0.0.1:8765 --device cuda \
+  --weights data/v15/pdpspars-202610132318-model-ppo.pt \
+  --cache-dir ~/.cache/vcmi-gym/es
+```
+
+Use `--opponent-weights` for a separate local opponent checkpoint. A file is reused only if its SHA-256 matches what the coordinator advertises. A mismatch falls back to downloading; the worker does not overwrite your supplied file. If the coordinator serves a different checkpoint after resuming, the worker needs a matching copy of that file too. The config and each generation's current policy head still come from the coordinator. Older coordinators that do not advertise checksums still work, but the worker downloads their checkpoints instead of guessing that a local file matches.
 
 ## Log to Weights & Biases
 
