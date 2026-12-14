@@ -11,6 +11,7 @@ import torch
 from torch import Tensor, nn
 
 from vcmi_gym.rl.v16.es import train as es
+from vcmi_gym.rl.v16.es.distributed import PairQueue
 from vcmi_gym.rl.v16.gaz.evaluate import MatchOptions
 from vcmi_gym.rl.v16.gaz.inference import GNNInference
 from vcmi_gym.rl.v16.gaz.tree import SearchConfig
@@ -104,8 +105,14 @@ def test_cli_trains_only_policy_head(
         baseline: GNNInference | None,
         _search: SearchConfig,
         mode: str,
+        *,
+        prefix: str = "",
     ) -> dict[str, object]:
         assert mode == "greedy"
+        if options.seed >= es.EVAL_SEED_OFFSET:
+            assert prefix.startswith("ES held-out evaluation") and options.progress_interval == 3
+        else:
+            assert not prefix and options.progress_interval == 0
         assert options.inference_batch == 3
         assert options.batch_wait_ms == 2.5
         assert baseline is not None and candidate.model is not baseline.model
@@ -153,6 +160,8 @@ def test_cli_trains_only_policy_head(
             "2.5",
             "--eval-every",
             "2",
+            "--eval-progress-interval",
+            "3",
             *(["--wandb", "--wandb-project", "benchmarks"] if wandb else []),
         ],
     )
@@ -173,10 +182,15 @@ def test_cli_trains_only_policy_head(
         {key: value for key, value in original.items() if not key.startswith("policy_head.")},
     )
     torch.testing.assert_close(cast(dict[str, Tensor], torch.load(model_path, weights_only=True)), original)
-    reports = [cast(dict[str, object], json.loads(line)) for line in capsys.readouterr().out.splitlines()]
+    capture = capsys.readouterr()
+    reports = [cast(dict[str, object], json.loads(line)) for line in capture.out.splitlines()]
+    assert "ES held-out evaluation (before, iteration 0): starting 12 games on coordinator" in capture.err
+    assert "ES held-out evaluation (after, iteration 2): finished in" in capture.err
     assert [report["phase"] for report in reports] == ["before", "train", "train", "after"]
     assert reports[1]["objective"] == "efficiency"
     assert reports[1]["games"] == 8
+    assert reports[1]["local_pair_workers"] == reports[1]["pair_workers"] == 1
+    assert reports[1]["local_pairs"] == 1 and reports[1]["remote_pairs"] == 0
     assert reports[1]["inference_batch"] == 3
     assert reports[1]["batch_wait_ms"] == 2.5
     assert [report["forward_calls"] for report in reports] == [1, 3, 3, 2]
@@ -220,8 +234,10 @@ def test_concurrent_pairs_match_serial(tmp_path: Path, monkeypatch: pytest.Monke
         baseline: GNNInference | None,
         _search: SearchConfig,
         _mode: str,
+        *,
+        prefix: str = "",
     ) -> dict[str, object]:
-        assert baseline is not None
+        assert not prefix and baseline is not None
         torch.testing.assert_close(baseline.model.state_dict(), original)
         vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
         with lock:
@@ -318,8 +334,11 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
         baseline: GNNInference | None,
         _search: SearchConfig,
         _mode: str,
+        *,
+        prefix: str = "",
     ) -> dict[str, object]:
         assert baseline is not None
+        assert bool(prefix) == (options.seed >= es.EVAL_SEED_OFFSET)
         torch.testing.assert_close(baseline.model.state_dict(), original)
         vector = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
         seeds.append(options.seed)
@@ -366,10 +385,12 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
         baseline: GNNInference | None,
         search: SearchConfig,
         mode: str,
+        *,
+        prefix: str = "",
     ) -> dict[str, object]:
         if options.seed == 31:  # First pair of generation 11.
             raise KeyboardInterrupt
-        return run_arena(options, env, candidate, baseline, search, mode)
+        return run_arena(options, env, candidate, baseline, search, mode, prefix=prefix)
 
     monkeypatch.setattr(es, "run_arena", until_interrupted)
     logged.clear()
@@ -380,3 +401,101 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
     assert [row["iteration"] for row in logged if "eval/mean_efficiency" in row] == [10]
     saved = cast(es.TrainerState, torch.load(split / "trainer.pt", weights_only=True))
     assert saved["iteration"] == 10
+
+
+def test_distributed_training_overlaps_evaluation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Publish remote work before evaluation, then run only the remaining pairs locally."""
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    weights = tmp_path / "initial.pt"
+    original = cast(dict[str, Tensor], ToyModel().state_dict())
+    torch.save(original, weights)
+    queue: PairQueue[es.PairResult] | None = None
+    events: list[str] = []
+    fitness = es.Fitness(0, 0, 8, 0)
+
+    @contextmanager
+    def serve(
+        _address: object, _token: str, broker: PairQueue[es.PairResult], *_args: object
+    ) -> Generator[tuple[str, int]]:
+        nonlocal queue
+        queue = broker
+        yield "127.0.0.1", 8765
+
+    def load_model(_config: object, _edges: object, _device: str, _weights: Path) -> GNNModel:
+        model = ToyModel().eval()
+        model.load_state_dict(original)
+        return cast(GNNModel, cast(object, model))
+
+    def load_config(_path: Path, _index: int, _map: str | None) -> tuple[dict[str, object], dict[str, object]]:
+        return {}, {"ignored_edges": []}
+
+    def run_arena(
+        options: MatchOptions,
+        _env: dict[str, object],
+        candidate: GNNInference,
+        _baseline: GNNInference | None,
+        _search: SearchConfig,
+        _mode: str,
+        *,
+        prefix: str = "",
+    ) -> dict[str, object]:
+        assert queue is not None
+        if options.seed < es.EVAL_SEED_OFFSET:
+            assert options.seed == 1 and not prefix
+            events.append("local")
+        elif "after" in prefix:
+            events.append("after")
+            assert queue.claim() == (None, True)
+        else:
+            iteration = 1 if "before" in prefix else 2
+            events.append(f"evaluation-{iteration - 1}")
+            head = queue.head(iteration)
+            assert head is not None
+            snapshot = cast(dict[str, list[float]], json.loads(head))
+            current = nn.utils.parameters_to_vector(candidate.model.policy_head.parameters()).detach()
+            torch.testing.assert_close(torch.tensor(snapshot["weights"]), current)
+            for index in range(iteration):
+                job, done = queue.claim()
+                assert not done and job is not None and (job.generation, job.index) == (iteration, index)
+                assert queue.complete(job, es.PairResult(fitness, fitness, None))
+                events.append(f"remote-{iteration}")
+        return {"win_rate": 0.0, "mean_efficiency": 0.0, "moves": 8, "cutoffs": 0}
+
+    monkeypatch.setenv("VCMI_ES_TOKEN", "test-token")
+    monkeypatch.setattr(es, "serve", serve)
+    monkeypatch.setattr(es, "load_config", load_config)
+    monkeypatch.setattr(es, "load_model", load_model)
+    monkeypatch.setattr(es, "run_arena", run_arena)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "es.train",
+            "--listen",
+            "127.0.0.1:8765",
+            "--config",
+            str(config),
+            "--weights",
+            str(weights),
+            "--output-dir",
+            str(tmp_path / "run"),
+            "--iterations",
+            "2",
+            "--directions",
+            "2",
+            "--eval-every",
+            "1",
+        ],
+    )
+    es.main()
+
+    assert events == ["evaluation-0", "remote-1", "local", "local", "evaluation-1", "remote-2", "remote-2", "after"]
+    result = capsys.readouterr()
+    reports = [cast(dict[str, object], json.loads(line)) for line in result.out.splitlines()]
+    assert [row["phase"] for row in reports] == ["coordinator", "before", "train", "eval", "train", "after"]
+    assert [row["local_pairs"] for row in reports if row["phase"] == "train"] == [1, 0]
+    assert [row["remote_pairs"] for row in reports if row["phase"] == "train"] == [1, 2]
+    assert "remote workers can train generation 2" in result.err

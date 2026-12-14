@@ -61,6 +61,7 @@ class _Args(Protocol):
     games: int
     eval_games: int
     eval_every: int | None
+    eval_progress_interval: float
     workers: int
     pair_workers: int
     sigma: float
@@ -264,7 +265,9 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
     options = MatchOptions(
         args.games, args.workers, args.max_moves, args.inference_batch, args.batch_wait_ms, 0, args.seed
     )
-    heldout = replace(options, games=args.eval_games, seed=EVAL_SEED_OFFSET + args.seed)
+    heldout = replace(
+        options, games=args.eval_games, seed=EVAL_SEED_OFFSET + args.seed, progress_interval=args.eval_progress_interval
+    )
 
     primary = make_evaluator(candidate, baseline)
     pair_workers = min(args.pair_workers, args.directions)
@@ -305,8 +308,8 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         }
         save_atomic(state, trainer_path)
 
-    def measure(match: MatchOptions, evaluator: Evaluator) -> dict[str, object]:
-        return run_arena(match, env_kwargs, evaluator.candidate, evaluator.baseline, search, "greedy")
+    def measure(match: MatchOptions, evaluator: Evaluator, *, prefix: str = "") -> dict[str, object]:
+        return run_arena(match, env_kwargs, evaluator.candidate, evaluator.baseline, search, "greedy", prefix=prefix)
 
     def emit(phase: str, **metrics: object) -> None:
         print(json.dumps(dict(metrics, phase=phase), sort_keys=True), flush=True)
@@ -330,9 +333,13 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             "mean_forward_batch_size": graphs / calls if calls else None,
         }
 
-    def evaluate_heldout(phase: str, iteration: int) -> None:
+    def evaluate_heldout(phase: str, iteration: int, *, queued_iteration: int | None = None) -> None:
+        label = f"ES held-out evaluation ({phase}, iteration {iteration})"
+        remote_status = "" if queued_iteration is None else f"; remote workers can train generation {queued_iteration}"
+        print(f"{label}: starting {heldout.games} games on coordinator{remote_status}", file=sys.stderr, flush=True)
+        started = perf_counter()
         profile = start_profile(primary, args.profile_inference)
-        stats = measure(heldout, primary)
+        stats = measure(heldout, primary, prefix=f"{label}: ")
         emit(
             phase=phase,
             iteration=iteration,
@@ -341,6 +348,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             **stats,
             **forward_metrics((forward_stats(profile, args.device),)),
         )
+        print(f"{label}: finished in {perf_counter() - started:.1f}s", file=sys.stderr, flush=True)
 
     queue: PairQueue[PairResult] | None = None
     server = nullcontext(None)
@@ -377,7 +385,9 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         artifacts["/manifest"] = json_bytes(manifest)
         server = serve(args.listen, token, queue, artifacts, PairResult.from_wire)
 
-    def generation(iteration: int, executor: ThreadPoolExecutor | None) -> None:
+    def generation(iteration: int, executor: ThreadPoolExecutor | None, *, evaluation: str | None) -> None:
+        if queue is None and evaluation is not None:
+            evaluate_heldout(evaluation, iteration - 1)
         started = perf_counter()
         if args.seed + iteration * args.workers >= EVAL_SEED_OFFSET:
             raise ValueError("training seed range exhausted before the reserved evaluation range")
@@ -402,13 +412,18 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
                 slots.put(evaluator)
 
         remote_pairs = 0
+        evaluation_window = 0.0
         if queue is None:
             jobs = enumerate(seeds, start=1)
             pairs = list(map(evaluate_pair, jobs) if executor is None else executor.map(evaluate_pair, jobs))
         else:
-            pairs, remote_pairs = distributed_generation(
-                queue, executor, pair_workers, iteration, match.seed, snapshot, seeds, evaluate_pair
-            )
+            head = json_bytes({"weights": [float(weight.item()) for weight in snapshot]})
+            queue.publish(iteration, match.seed, seeds, head)
+            if evaluation is not None:
+                eval_started = perf_counter()
+                evaluate_heldout(evaluation, iteration - 1, queued_iteration=iteration)
+                evaluation_window = perf_counter() - eval_started
+            pairs, remote_pairs = collect_distributed_pairs(queue, executor, pair_workers, evaluate_pair)
 
         def objective(stats: Fitness) -> float:
             return stats.win_rate if args.objective == "win-rate" else stats.mean_efficiency
@@ -436,6 +451,8 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             games=games,
             games_per_second=games / seconds,
             pair_workers=pair_workers,
+            local_pair_workers=pair_workers,
+            local_pairs=len(pairs) - remote_pairs,
             remote_pairs=remote_pairs,
             workers_per_candidate=match.workers,
             inference_batch=match.inference_batch,
@@ -448,6 +465,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             differing_pairs=changed,
             gradient_norm=gradient.dot(gradient).sqrt().item(),
             seconds=seconds,
+            evaluation_window_seconds=evaluation_window,
             **forward_metrics(pair.forward for pair in pairs),
         )
 
@@ -492,8 +510,6 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         save_trainer(start_iteration)
         if address is not None:
             emit(phase="coordinator", host=address[0], port=address[1], local_pair_workers=pair_workers)
-        if args.eval_games and start_iteration == 0:
-            evaluate_heldout("before", 0)
         executor = (
             ThreadPoolExecutor(max_workers=pair_workers, thread_name_prefix="es-pair")
             if pair_workers > 1 or (queue is not None and pair_workers > 0)
@@ -504,29 +520,30 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
                 count(start_iteration + 1) if end_iteration is None else range(start_iteration + 1, end_iteration + 1)
             )
             for iteration in iterations:
-                generation(iteration, executor)
-                if args.eval_games and eval_every and iteration % eval_every == 0 and iteration != end_iteration:
-                    evaluate_heldout("eval", iteration)
+                previous = iteration - 1
+                evaluation = None
+                if args.eval_games:
+                    if previous == 0:
+                        evaluation = "before"
+                    elif previous > start_iteration and eval_every and previous % eval_every == 0:
+                        evaluation = "eval"
+                generation(iteration, executor, evaluation=evaluation)
         finally:
             if executor is not None:
                 executor.shutdown(cancel_futures=True)
         if args.eval_games and end_iteration is not None:
+            if queue is not None:
+                queue.finish()
             evaluate_heldout("after", end_iteration)
 
 
-def distributed_generation(
+def collect_distributed_pairs(
     queue: PairQueue[PairResult],
     executor: ThreadPoolExecutor | None,
     local_workers: int,
-    iteration: int,
-    battle_seed: int,
-    snapshot: Tensor,
-    seeds: list[int],
     evaluate_pair: Callable[[tuple[int, int]], PairResult],
 ) -> tuple[list[PairResult], int]:
-    """Let local and remote evaluators claim from the same generation queue."""
-    head = json_bytes({"weights": [float(weight.item()) for weight in snapshot]})
-    queue.publish(iteration, battle_seed, seeds, head)
+    """Join an already published generation with idle coordinator evaluators."""
     stop = Event()
 
     def local_work() -> None:
@@ -538,7 +555,11 @@ def distributed_generation(
                 result = evaluate_pair((job.index + 1, job.seed))
                 assert queue.complete(job, result), job
 
-    local = [executor.submit(local_work) for _ in range(local_workers)] if executor is not None else []
+    local = (
+        [executor.submit(local_work) for _ in range(local_workers)]
+        if executor is not None and queue.results() is None
+        else []
+    )
     try:
         while (results := queue.results()) is None:
             for future in local:
@@ -588,6 +609,12 @@ def main() -> None:
         "--eval-every",
         type=int,
         help="evaluate every N completed generations (default: 10 for unbounded runs, 0 otherwise; 0 disables)",
+    )
+    parser.add_argument(
+        "--eval-progress-interval",
+        type=float,
+        default=10,
+        help="seconds between coordinator evaluation progress messages (default: 10; 0 shows only start and end)",
     )
     parser.add_argument("--workers", type=int, default=4, help="maximum parallel battles per candidate")
     parser.add_argument(
@@ -657,6 +684,7 @@ def main() -> None:
             "profile_inference",
             "eval_games",
             "eval_every",
+            "eval_progress_interval",
             "wandb",
         }
         effective = checkpoint_options(args)
@@ -671,6 +699,8 @@ def main() -> None:
         parser.error("iterations must be positive or omitted")
     if args.eval_every is not None and args.eval_every < 0:
         parser.error("eval-every must be nonnegative")
+    if not isfinite(args.eval_progress_interval) or args.eval_progress_interval < 0:
+        parser.error("eval-progress-interval must be nonnegative and finite")
     if args.pair_workers < 0 or (args.pair_workers == 0 and args.listen is None):
         parser.error("pair-workers must be positive without --listen, or nonnegative with --listen")
     if not isfinite(args.lease_seconds) or args.lease_seconds < 3:
