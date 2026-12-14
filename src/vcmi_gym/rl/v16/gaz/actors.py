@@ -374,11 +374,16 @@ def game_workers(
     shared_kwargs = {"opponent": "OTHER_ENV", **env_kwargs}
     del shared_kwargs["seed"]
     print(
-        f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) "
-        f"with shared kwargs {shared_kwargs!r}",
+        f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) ",
         file=sys.stderr,
         flush=True,
     )
+    # print(
+    #     f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) "
+    #     f"with shared kwargs {shared_kwargs!r}",
+    #     file=sys.stderr,
+    #     flush=True,
+    # )
     ctx = mp.get_context("spawn")
     actors: dict[PipeEndpoint, BaseProcess] = {}
     completed = False
