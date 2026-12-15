@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import os
-import sys
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -17,6 +16,7 @@ from numpy.typing import NDArray
 
 from .inference import PipeEndpoint, Predict, serve_inference
 from .rollouts import compare_rollouts
+from .run_io import log_progress
 from .tree import REMAINING_VALUE_SCALE, LeafPrediction, SearchConfig, SearchProfile, player_value, tree_search
 
 if TYPE_CHECKING:
@@ -373,11 +373,7 @@ def game_workers(
     assert workers >= 1, workers
     shared_kwargs = {"opponent": "OTHER_ENV", **env_kwargs}
     del shared_kwargs["seed"]
-    print(
-        f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) ",
-        file=sys.stderr,
-        flush=True,
-    )
+    log_progress(f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1})")
     # print(
     #     f"GAZ pool: starting {workers} VcmiEnv workers (seeds {seed} through {seed + workers - 1}) "
     #     f"with shared kwargs {shared_kwargs!r}",

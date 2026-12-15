@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, replace
 from hashlib import file_digest, sha256
@@ -15,7 +14,7 @@ from pathlib import Path
 from re import fullmatch
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import perf_counter, sleep, strftime
+from time import perf_counter, sleep
 from typing import NotRequired, Protocol, TypedDict, cast, override
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -27,6 +26,7 @@ from torch import Tensor
 from ..gaz.evaluate import MatchOptions, run_arena
 from ..gaz.inference import GNNInference
 from ..gaz.model import load_config, load_model
+from ..gaz.run_io import log_progress
 from ..gaz.tree import SearchConfig
 from .distributed import Job, JobData, json_bytes
 from .train import make_evaluator, score_pair
@@ -67,7 +67,7 @@ class _Args(Protocol):
 
 def log(message: str) -> None:
     """Keep worker progress visible even when stderr is redirected."""
-    print(f"[{strftime('%H:%M:%S')}] ES worker: {message}", file=sys.stderr, flush=True)
+    log_progress(f"ES worker: {message}")
 
 
 def read_download(response: HTTPResponse, path: str, interval: float) -> bytes:

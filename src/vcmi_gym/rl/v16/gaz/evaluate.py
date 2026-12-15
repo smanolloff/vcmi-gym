@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from math import isfinite
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from .actors import collect_games, game_workers
 from .inference import GNNInference, Predict, Prediction
 from .model import load_config, load_model
+from .run_io import log_progress
 from .tree import DEFAULT_Q_MIN_SPAN, SearchConfig, ValueTarget
 
 if TYPE_CHECKING:
@@ -122,15 +122,12 @@ def run_match(
 
     def progress(workers: int, graphs: int) -> None:
         elapsed = perf_counter() - started
-        print(
-            f"{label}: {completed}/{games} games complete, {graphs:,} graphs, "
-            f"{workers} active workers ({elapsed:.1f}s)",
-            file=sys.stderr,
-            flush=True,
+        log_progress(
+            f"{label}: {completed}/{games} games complete, {graphs:,} graphs, {workers} active workers ({elapsed:.1f}s)"
         )
 
     if options.progress_interval:
-        print(f"{label}: starting {games} games", file=sys.stderr, flush=True)
+        log_progress(f"{label}: starting {games} games")
     stats = collect_games(
         actors,
         predict,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -28,7 +27,7 @@ from torch import Tensor, nn
 from ..gaz.evaluate import MatchOptions, run_arena
 from ..gaz.inference import GNNInference, InferenceProfile
 from ..gaz.model import load_config, load_model, load_model_state
-from ..gaz.run_io import flatten_metrics, open_wandb
+from ..gaz.run_io import flatten_metrics, log_progress, open_wandb, utc_timestamp
 from ..gaz.tree import SearchConfig
 from .distributed import PairQueue, json_bytes, serve
 
@@ -52,6 +51,7 @@ class TrainerState(TypedDict):
 class _Args(Protocol):
     config: Path
     weights: Path
+    resume: Path | None
     output_dir: Path
     opponent: Literal["checkpoint", "battleai"]
     opponent_weights: Path | None
@@ -312,7 +312,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         return run_arena(match, env_kwargs, evaluator.candidate, evaluator.baseline, search, "greedy", prefix=prefix)
 
     def emit(phase: str, **metrics: object) -> None:
-        print(json.dumps(dict(metrics, phase=phase), sort_keys=True), flush=True)
+        print(json.dumps(dict(metrics, phase=phase, timestamp=utc_timestamp()), sort_keys=True), flush=True)
         if tracker is not None and phase in ("train", "before", "eval", "after"):
             iteration = cast(int, metrics.pop("iteration"))
             prefix = "train/" if phase == "train" else "eval/"
@@ -336,7 +336,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
     def evaluate_heldout(phase: str, iteration: int, *, queued_iteration: int | None = None) -> None:
         label = f"ES held-out evaluation ({phase}, iteration {iteration})"
         remote_status = "" if queued_iteration is None else f"; remote workers can train generation {queued_iteration}"
-        print(f"{label}: starting {heldout.games} games on coordinator{remote_status}", file=sys.stderr, flush=True)
+        log_progress(f"{label}: starting {heldout.games} games on coordinator{remote_status}")
         started = perf_counter()
         profile = start_profile(primary, args.profile_inference)
         stats = measure(heldout, primary, prefix=f"{label}: ")
@@ -348,7 +348,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             **stats,
             **forward_metrics((forward_stats(profile, args.device),)),
         )
-        print(f"{label}: finished in {perf_counter() - started:.1f}s", file=sys.stderr, flush=True)
+        log_progress(f"{label}: finished in {perf_counter() - started:.1f}s")
 
     queue: PairQueue[PairResult] | None = None
     server = nullcontext(None)
@@ -399,7 +399,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             index, seed = job
             evaluator = slots.get()
             try:
-                print(f"ES {iteration}/{iteration_limit}: pair {index}/{args.directions}", file=sys.stderr, flush=True)
+                log_progress(f"ES {iteration}/{iteration_limit}: pair {index}/{args.directions}")
                 return score_pair(
                     evaluator,
                     snapshot,
@@ -470,27 +470,24 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         )
 
     tracking = nullcontext(None)
+    wandb_config: dict[str, object] = {}
     if args.wandb:
         training_config = {
+            **saved_options,
             **asdict(options),
-            "config": str(args.config),
-            "weights": str(args.weights),
-            "opponent": opponent_name,
-            "objective": args.objective,
+            "resume": str(args.resume.resolve()) if args.resume is not None else None,
+            "start_iteration": start_iteration,
+            "requested_iterations": args.iterations,
             "iterations": end_iteration,
-            "directions": args.directions,
+            "requested_pair_workers": args.pair_workers,
             "pair_workers": pair_workers,
             "distributed": args.listen is not None,
-            "lease_seconds": args.lease_seconds,
-            "sigma": args.sigma,
-            "learning_rate": args.learning_rate,
-            "device": args.device,
-            "torch_threads": args.torch_threads,
-            "profile_inference": args.profile_inference,
-            "eval_games": heldout.games,
+            "opponent_type": args.opponent,
+            "opponent": opponent_name,
             "eval_every": eval_every,
             "eval_seed": heldout.seed,
         }
+        wandb_config = {"training": training_config, "model": model_config, "environment": env_kwargs}
         tracking = open_wandb(
             project=args.wandb_project,
             group=args.wandb_group,
@@ -498,11 +495,13 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             run_id=wandb_run_id,
             entity=wandb_entity,
             must_resume=wandb_run_id is not None,
-            config={"training": training_config, "model": model_config, "environment": env_kwargs},
+            config=wandb_config if wandb_run_id is None else {},
         )
 
     with tracking as tracker, server as address:
         if tracker is not None:
+            if wandb_run_id is not None:
+                tracker.config.update(wandb_config, allow_val_change=True)  # pyright: ignore[reportUnknownMemberType]
             wandb_run_id, wandb_entity = tracker.id, tracker.entity
             tracker.define_metric("iteration")
             tracker.define_metric("train/*", step_metric="iteration")
@@ -721,7 +720,7 @@ def main() -> None:
     try:
         train(args, resume)
     except KeyboardInterrupt:
-        print("ES interrupted; resume from the last saved trainer.pt.", file=sys.stderr, flush=True)
+        log_progress("ES interrupted; resume from the last saved trainer.pt.")
         raise SystemExit(130) from None
 
 

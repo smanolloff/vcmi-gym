@@ -2,6 +2,7 @@ import json
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier, Lock
 from typing import cast
@@ -85,7 +86,14 @@ def test_cli_trains_only_policy_head(
         assert settings["name"] == output.name
         config = cast(dict[str, dict[str, object]], settings["config"])
         assert config["training"]["objective"] == "efficiency"
-        assert config["training"]["eval_seed"] == es.EVAL_SEED_OFFSET + 4
+        training = config["training"]
+        assert training["eval_seed"] == es.EVAL_SEED_OFFSET + 4
+        assert training["eval_progress_interval"] == 3
+        assert training["output_dir"] == str(output)
+        assert training["opponent_type"] == "checkpoint"
+        assert training["opponent_weights"] is None
+        assert training["resume"] is None
+        assert set(config) == {"training", "model", "environment"}
         lifecycle.append("opened")
         try:
             yield Tracker()
@@ -186,6 +194,11 @@ def test_cli_trains_only_policy_head(
     reports = [cast(dict[str, object], json.loads(line)) for line in capture.out.splitlines()]
     assert "ES held-out evaluation (before, iteration 0): starting 12 games on coordinator" in capture.err
     assert "ES held-out evaluation (after, iteration 2): finished in" in capture.err
+    for line in capture.err.splitlines():
+        if "ES " in line:
+            assert line.startswith("[")
+            assert datetime.fromisoformat(line[1:].split("]", 1)[0]).tzinfo == UTC
+    assert all(datetime.fromisoformat(cast(str, row["timestamp"])).tzinfo == UTC for row in reports)
     assert [report["phase"] for report in reports] == ["before", "train", "train", "after"]
     assert reports[1]["objective"] == "efficiency"
     assert reports[1]["games"] == 8
@@ -296,13 +309,23 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
     torch.save(original, initial)
     logged: list[dict[str, int | float]] = []
     opens: list[tuple[object, object, object]] = []
+    config_updates: list[dict[str, object]] = []
     seeds: list[int] = []
+
+    class Config:
+        """Record effective configs written to the resumed run."""
+
+        def update(self, values: dict[str, object], *, allow_val_change: bool) -> None:
+            """Check that runtime overrides may replace old config values."""
+            assert allow_val_change
+            config_updates.append(values)
 
     class Tracker:
         """In-memory W&B run."""
 
         id: str = "run-123"
         entity: str = "test-team"
+        config: Config = Config()
 
         def define_metric(self, _name: str, *, step_metric: str | None = None) -> None:
             """Check custom iteration axes."""
@@ -361,8 +384,13 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
     split = tmp_path / "split"
     run(*common, "--output-dir", str(split), "--iterations", "1", "--wandb")
     (split / "latest.pt").unlink()
-    run("--resume", str(split / "trainer.pt"), "--iterations", "2")
+    run("--resume", str(split / "trainer.pt"), "--iterations", "2", "--eval-progress-interval", "5")
 
+    assert len(config_updates) == 1
+    updated = cast(dict[str, object], config_updates[0]["training"])
+    assert updated["resume"] == str(split / "trainer.pt")
+    assert updated["start_iteration"] == 1 and updated["iterations"] == 3
+    assert updated["eval_progress_interval"] == 5
     assert opens == [(None, None, False), ("run-123", "test-team", True)]
     assert [row["iteration"] for row in logged] == [0, 1, 1, 2, 3, 3]
     assert [row["eval/seed"] for row in logged if "eval/seed" in row] == [es.EVAL_SEED_OFFSET + 1] * 3

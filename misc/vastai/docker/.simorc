@@ -265,6 +265,7 @@ service cron start || :
 
 (
   source /root/.simorc
+  killall autossh || :
   /usr/bin/autossh -M 0 -fNT -o "StrictHostKeyChecking=accept-new" -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -L 127.0.0.1:8765:127.0.0.1:8765 -p $COORDINATOR_PORT root@$COORDINATOR_HOST
 )
 

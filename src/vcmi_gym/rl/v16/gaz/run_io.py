@@ -1,12 +1,14 @@
-"""Optional W&B metrics and S3 checkpoint archives for GAZ training."""
+"""Progress logs and optional W&B metrics and S3 checkpoint archives."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import sys
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlsplit
 
@@ -17,6 +19,16 @@ if TYPE_CHECKING:
 
 
 type Metric = int | float
+
+
+def utc_timestamp() -> str:
+    """Use the same unambiguous wall-clock format across machines."""
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def log_progress(message: str) -> None:
+    """Write timestamped progress to stderr without contaminating JSON output."""
+    print(f"[{utc_timestamp()}] {message}", file=sys.stderr, flush=True)
 
 
 def flatten_metrics(metrics: Mapping[str, object], prefix: str = "") -> dict[str, Metric]:
