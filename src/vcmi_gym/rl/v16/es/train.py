@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
@@ -242,6 +242,22 @@ def checkpoint_options(args: _Args) -> dict[str, object]:
     }
 
 
+def config_metrics(settings: Mapping[str, object], prefix: str = "config/") -> dict[str, int | float | str | None]:
+    """Keep numeric settings chartable and retain other settings in run history."""
+    metrics: dict[str, int | float | str | None] = {}
+    for key, value in settings.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, Mapping) and value:
+            metrics.update(config_metrics(cast(Mapping[str, object], value), f"{name}/"))
+        elif isinstance(value, bool):
+            metrics[name] = int(value)
+        elif value is None or isinstance(value, (int, float, str)):
+            metrics[name] = value
+        else:
+            metrics[name] = json.dumps(value, sort_keys=True)
+    return metrics
+
+
 def train(args: _Args, resume: TrainerState | None = None) -> None:
     """Optimize the policy head against a fixed opponent and report held-out results."""
     token = os.environ["VCMI_ES_TOKEN"] if args.listen is not None else ""
@@ -470,7 +486,7 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
         )
 
     tracking = nullcontext(None)
-    wandb_config: dict[str, object] = {}
+    startup_metrics: dict[str, int | float | str | None] = {}
     if args.wandb:
         training_config = {
             **saved_options,
@@ -487,7 +503,9 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             "eval_every": eval_every,
             "eval_seed": heldout.seed,
         }
-        wandb_config = {"training": training_config, "model": model_config, "environment": env_kwargs}
+        startup_metrics = config_metrics(
+            {"training": training_config, "model": model_config, "environment": env_kwargs}
+        )
         tracking = open_wandb(
             project=args.wandb_project,
             group=args.wandb_group,
@@ -495,17 +513,17 @@ def train(args: _Args, resume: TrainerState | None = None) -> None:
             run_id=wandb_run_id,
             entity=wandb_entity,
             must_resume=wandb_run_id is not None,
-            config=wandb_config if wandb_run_id is None else {},
+            config={},
         )
 
     with tracking as tracker, server as address:
         if tracker is not None:
-            if wandb_run_id is not None:
-                tracker.config.update(wandb_config, allow_val_change=True)  # pyright: ignore[reportUnknownMemberType]
             wandb_run_id, wandb_entity = tracker.id, tracker.entity
             tracker.define_metric("iteration")
             tracker.define_metric("train/*", step_metric="iteration")
             tracker.define_metric("eval/*", step_metric="iteration")
+            tracker.define_metric("config/*", step_metric="iteration")
+            tracker.log({"iteration": start_iteration, **startup_metrics})
         save_trainer(start_iteration)
         if address is not None:
             emit(phase="coordinator", host=address[0], port=address[1], local_pair_workers=pair_workers)

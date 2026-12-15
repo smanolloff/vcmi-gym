@@ -96,7 +96,7 @@ If W&B was enabled, the trainer reopens the saved online run under the same enti
 
 Older `latest.pt` files without a `trainer.pt` can only warm-start a new run with `--weights`.
 
-W&B Config stores the resolved coordinator options under `training`, the model config under `model`, and the selected battle config under `environment`. Resuming refreshes these settings in the same W&B run. The coordinator does not send auth tokens or collect worker-local flags.
+Each coordinator launch logs its settings as one W&B history row at the current iteration (`0` for a new run, or the checkpoint iteration on resume). Look under `config/training/*`, `config/model/*`, and `config/environment/*`, not the Config tab. Numbers are chartable, booleans are `0` or `1`, and strings and arrays are recorded as text (arrays use JSON). The coordinator does not send auth tokens or collect worker-local flags.
 
 Coordinator JSON records include a UTC `timestamp`. Coordinator and worker progress messages use the same UTC format (for example, `[2026-12-14T16:06:30.123Z]`) so you can compare evaluation and pair timings across hosts. Keep the host clocks synchronized.
 

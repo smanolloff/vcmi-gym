@@ -60,7 +60,7 @@ def test_cli_trains_only_policy_head(
     output = tmp_path / "run"
     seeds: list[int] = []
     candidate_weights: list[Tensor] = []
-    logged: list[dict[str, int | float]] = []
+    logged: list[dict[str, object]] = []
     lifecycle: list[str] = []
     definitions: list[tuple[str, str | None]] = []
 
@@ -74,8 +74,8 @@ def test_cli_trains_only_policy_head(
             """Record a metric axis definition."""
             definitions.append((name, step_metric))
 
-        def log(self, metrics: dict[str, int | float]) -> None:
-            """Record one generation or held-out result."""
+        def log(self, metrics: dict[str, object]) -> None:
+            """Record one W&B history row."""
             logged.append(metrics)
 
     @contextmanager
@@ -84,16 +84,7 @@ def test_cli_trains_only_policy_head(
         assert settings["project"] == "benchmarks"
         assert settings["group"] == "v16-es"
         assert settings["name"] == output.name
-        config = cast(dict[str, dict[str, object]], settings["config"])
-        assert config["training"]["objective"] == "efficiency"
-        training = config["training"]
-        assert training["eval_seed"] == es.EVAL_SEED_OFFSET + 4
-        assert training["eval_progress_interval"] == 3
-        assert training["output_dir"] == str(output)
-        assert training["opponent_type"] == "checkpoint"
-        assert training["opponent_weights"] is None
-        assert training["resume"] is None
-        assert set(config) == {"training", "model", "environment"}
+        assert settings["config"] == {}
         lifecycle.append("opened")
         try:
             yield Tracker()
@@ -213,7 +204,22 @@ def test_cli_trains_only_policy_head(
     assert reports[1]["mean_forward_batch_size"] == pytest.approx(8 / 3)
     if wandb:
         assert lifecycle == ["opened", "closed"]
-        assert definitions == [("iteration", None), ("train/*", "iteration"), ("eval/*", "iteration")]
+        assert definitions == [
+            ("iteration", None),
+            ("train/*", "iteration"),
+            ("eval/*", "iteration"),
+            ("config/*", "iteration"),
+        ]
+        startup, *logged = logged
+        assert startup["iteration"] == 0
+        assert startup["config/training/objective"] == "efficiency"
+        assert startup["config/training/eval_seed"] == es.EVAL_SEED_OFFSET + 4
+        assert startup["config/training/eval_progress_interval"] == 3
+        assert startup["config/training/output_dir"] == str(output)
+        assert startup["config/training/opponent_type"] == "checkpoint"
+        assert startup["config/training/opponent_weights"] is None
+        assert startup["config/training/resume"] is None
+        assert startup["config/environment/ignored_edges"] == "[]"
         assert [row["iteration"] for row in logged] == [0, 1, 2, 2]
         assert logged[0]["eval/mean_efficiency"] == reports[0]["mean_efficiency"]
         assert logged[1]["train/remote_pairs"] == 0
@@ -307,36 +313,27 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
     initial = tmp_path / "initial.pt"
     original = cast(dict[str, Tensor], ToyModel().state_dict())
     torch.save(original, initial)
-    logged: list[dict[str, int | float]] = []
+    logged: list[dict[str, object]] = []
     opens: list[tuple[object, object, object]] = []
-    config_updates: list[dict[str, object]] = []
     seeds: list[int] = []
-
-    class Config:
-        """Record effective configs written to the resumed run."""
-
-        def update(self, values: dict[str, object], *, allow_val_change: bool) -> None:
-            """Check that runtime overrides may replace old config values."""
-            assert allow_val_change
-            config_updates.append(values)
 
     class Tracker:
         """In-memory W&B run."""
 
         id: str = "run-123"
         entity: str = "test-team"
-        config: Config = Config()
 
         def define_metric(self, _name: str, *, step_metric: str | None = None) -> None:
             """Check custom iteration axes."""
             assert step_metric in (None, "iteration")
 
-        def log(self, metrics: dict[str, int | float]) -> None:
+        def log(self, metrics: dict[str, object]) -> None:
             """Collect logged rows from both training segments."""
             logged.append(metrics)
 
     @contextmanager
     def open_wandb(**settings: object) -> Generator[Tracker]:
+        assert settings["config"] == {}
         opens.append((settings["run_id"], settings["entity"], settings["must_resume"]))
         yield Tracker()
 
@@ -386,13 +383,13 @@ def test_resume_preserves_update_and_wandb_run(tmp_path: Path, monkeypatch: pyte
     (split / "latest.pt").unlink()
     run("--resume", str(split / "trainer.pt"), "--iterations", "2", "--eval-progress-interval", "5")
 
-    assert len(config_updates) == 1
-    updated = cast(dict[str, object], config_updates[0]["training"])
-    assert updated["resume"] == str(split / "trainer.pt")
-    assert updated["start_iteration"] == 1 and updated["iterations"] == 3
-    assert updated["eval_progress_interval"] == 5
+    startup, resumed = [row for row in logged if "config/training/resume" in row]
+    assert startup["config/training/resume"] is None
+    assert resumed["config/training/resume"] == str(split / "trainer.pt")
+    assert resumed["config/training/start_iteration"] == 1 and resumed["config/training/iterations"] == 3
+    assert resumed["config/training/eval_progress_interval"] == 5
     assert opens == [(None, None, False), ("run-123", "test-team", True)]
-    assert [row["iteration"] for row in logged] == [0, 1, 1, 2, 3, 3]
+    assert [row["iteration"] for row in logged] == [0, 0, 1, 1, 1, 2, 3, 3]
     assert [row["eval/seed"] for row in logged if "eval/seed" in row] == [es.EVAL_SEED_OFFSET + 1] * 3
     assert [seed for seed in seeds if seed < es.EVAL_SEED_OFFSET] == full_seeds
     expected = cast(es.TrainerState, torch.load(full / "trainer.pt", weights_only=True))
