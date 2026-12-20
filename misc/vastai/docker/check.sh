@@ -28,7 +28,13 @@ if [ -e /workspace/.check ] && ! $FORCE; then
 fi
 
 
-function http() {
+function http0() {
+  curl --fail-with-body -sLH "Authorization: Bearer $VAST_API_KEY" \
+    --url "https://console.vast.ai/api/v1/instances/$VASTAI_INSTANCE_ID" \
+    -X "$1" --json "$2"
+}
+
+function http1() {
   curl --fail-with-body -sLH "Authorization: Bearer $VAST_API_KEY" \
     --url "https://console.vast.ai/api/v1/instances/$VASTAI_INSTANCE_ID" \
     -X "$1" --json "$2"
@@ -78,18 +84,18 @@ function check() {
   if [ "${t%.*}" -le $ROLLOUT_SECONDS ]; then
     echo "CHECK PASSED: t=$t (max=$ROLLOUT_SECONDS)"
     $TAG && tmux rename-window $VASTAI_INSTANCE_ID:PASSED || :
-    $TAG && http PUT '{"label": "PASSED"}' || :
+    $TAG && http0 PUT '{"label": "PASSED"}' || :
     echo 1 > /workspace/.check
   else
     echo "CHECK FAILED: t=$t (max=$ROLLOUT_SECONDS)"
     $TAG && tmux rename-window $VASTAI_INSTANCE_ID:FAILED || :
-    $TAG && http PUT '{"label": "FAILED"}' || :
-    $DEL && http DELETE '{}' || :
+    $TAG && http0 PUT '{"label": "FAILED"}' || :
+    $DEL && http0 DELETE '{}' || :
     echo 0 > /workspace/.check
   fi
 }
 
-$TAG && http PUT '{"label": "check..."}' || :
+$TAG && http0 PUT '{"label": "check..."}' || :
 
 # Return is 0 if passed or failed, non-0 if errored
 check
