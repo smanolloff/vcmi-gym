@@ -18,11 +18,11 @@ import gymnasium
 from gymnasium.envs.registration import registry
 
 from .envs.v15.vcmi_env import VcmiEnv as VcmiEnv_v15
-from .envs.v16.vcmi_env import VcmiEnv as VcmiEnv_v16
+from .envs.v17.vcmi_env import VcmiEnv as VcmiEnv_v17
 
 
 def register_envs():
-    for v in [15, 16]:
+    for v in [15, 17]:
         env_id = f"VCMI-v{v}"
         entry_point = f"vcmi_gym:VcmiEnv_v{v}"
         if env_id not in registry:
@@ -32,5 +32,5 @@ def register_envs():
 all = [
     register_envs,
     VcmiEnv_v15,
-    VcmiEnv_v16,
+    VcmiEnv_v17,
 ]

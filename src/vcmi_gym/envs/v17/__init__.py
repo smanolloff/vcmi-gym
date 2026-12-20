@@ -1,6 +1,9 @@
-"""Public v17 environment and two-sided battle session."""
-
-from .battle_session import BattleSession
 from .vcmi_env import VcmiEnv
+# from .test_helper import TestHelper
+# from .decoder.other import HexAction
 
-__all__ = ["BattleSession", "VcmiEnv"]
+all = [
+    VcmiEnv,
+    # TestHelper,
+    # HexAction
+]
