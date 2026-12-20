@@ -79,6 +79,10 @@ namespace Connector::V17 {
             case ET::EDGE_HEX_IS_END_OF_ACTION: return process(S17::EncodingTraits<EA::Hex_IsEndOf_Action>::encoding);
             case ET::EDGE_ACTION_BLOCKS_UNIT: return process(S17::EncodingTraits<EA::Action_Blocks_Unit>::encoding);
             case ET::EDGE_UNIT_BLOCKED_BY_ACTION: return process(S17::EncodingTraits<EA::Unit_BlockedBy_Action>::encoding);
+            case ET::EDGE_HEX_STOPS_UNIT: return process(S17::EncodingTraits<EA::Hex_Stops_Unit>::encoding);
+            case ET::EDGE_UNIT_IS_STOPPED_BY_HEX: return process(S17::EncodingTraits<EA::Unit_IsStoppedBy_Hex>::encoding);
+            case ET::EDGE_HEX_DAMAGES_UNIT: return process(S17::EncodingTraits<EA::Hex_Damages_Unit>::encoding);
+            case ET::EDGE_UNIT_IS_DAMAGED_BY_HEX: return process(S17::EncodingTraits<EA::Unit_IsDamagedBy_Hex>::encoding);
             case ET::EDGE_UNIT_BECOMES_MELEE_THREAT_AFTER_ACTION: return process(S17::EncodingTraits<EA::Unit_BecomesMeleeThreatAfter_Action>::encoding);
             case ET::EDGE_UNIT_BECOMES_SHOOT_THREAT_AFTER_ACTION: return process(S17::EncodingTraits<EA::Unit_BecomesShootThreatAfter_Action>::encoding);
             case ET::EDGE_UNIT_IS_MELEED_BY_ACTION: return process(S17::EncodingTraits<EA::Unit_IsMeleedBy_Action>::encoding);
@@ -90,7 +94,7 @@ namespace Connector::V17 {
             default:
                 throw std::runtime_error("GetEncoding: unexpected ElementType: " + std::to_string(EI(type)));
             }
-            static_assert(static_cast<int>(S17::Graph::ElementType::_count) == 35);
+            static_assert(static_cast<int>(S17::Graph::ElementType::_count) == 39);
         }
     }
 

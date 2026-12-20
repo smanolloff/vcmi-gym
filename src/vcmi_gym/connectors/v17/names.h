@@ -30,6 +30,10 @@ namespace Connector::V17::Names {
     std::string Attr(S15::Graph::EdgeAttributes::Unit_MeleeDmg_Unit a);
     std::string Attr(S15::Graph::EdgeAttributes::Unit_ShootDmg_Unit a);
     std::string Attr(S15::Graph::EdgeAttributes::Unit_Blocks_Unit a);
+    std::string Attr(S15::Graph::EdgeAttributes::Hex_Stops_Unit a);
+    std::string Attr(S15::Graph::EdgeAttributes::Unit_IsStoppedBy_Hex a);
+    std::string Attr(S15::Graph::EdgeAttributes::Hex_Damages_Unit a);
+    std::string Attr(S15::Graph::EdgeAttributes::Unit_IsDamagedBy_Hex a);
     std::string Attr(S15::Graph::EdgeAttributes::Unit_Occupies_Hex a);
     std::string Attr(S15::Graph::EdgeAttributes::Hex_OccupiedBy_Unit a);
     std::string Attr(S15::Graph::EdgeAttributes::Action_By_Unit a);
@@ -46,5 +50,5 @@ namespace Connector::V17::Names {
     std::string Attr(S15::Graph::EdgeAttributes::Unit_BecomesShootTargetAfter_Action a);
     std::string Attr(S15::Graph::EdgeAttributes::Hex_BecomesMeleeTargetAfter_Action a);
     std::string Attr(S15::Graph::EdgeAttributes::Hex_BecomesShootTargetAfter_Action a);
-    static_assert(static_cast<int>(S15::Graph::ElementType::_count) == 35);
+    static_assert(static_cast<int>(S15::Graph::ElementType::_count) == 39);
 }

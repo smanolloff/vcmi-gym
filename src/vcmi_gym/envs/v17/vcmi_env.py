@@ -31,7 +31,7 @@ from numpy.typing import NDArray
 
 from ..util import log
 from ._types import EdgeKey, FeatureSchema, GraphObservation
-from .decode import DecodedNode, make_node_namedtuple_class
+from .decode import DecodedNode, decode_graph, make_node_namedtuple_class
 from .pyconnector import ACTION_TYPES, COMBAT_RESULTS, EDGE_TYPES, MAX_ROUNDS, NODE_TYPES, PyConnector, tracelog
 
 
@@ -267,8 +267,8 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
         random_terrain_chance: int = 0,
         mirror_armies: bool = False,
         random_armies: bool = False,
-        random_army_value_min: int = 5000,
-        random_army_value_max: int = 5_000_000,
+        random_army_value_min: int = 500,
+        random_army_value_max: int = 500_000,
         random_army_target_var: int = 30,
         target_mod: float = 1.0,
         opponent_target_mod: float = 1.0,
@@ -586,6 +586,7 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
         """Remove ignored relations without modifying the connector's observation."""
         return {**obs, "edges": {key: edge for key, edge in obs["edges"].items() if key not in self.ignored_edges}}
 
+
     def decode(self) -> dict[str, list[DecodedNode]]:
         """Decode every node in the current observation."""
         return self.__class__.decode_obs(self.obs)
@@ -614,7 +615,7 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
     @staticmethod
     def decode_obs(state: GraphObservation) -> dict[str, list[DecodedNode]]:
         """Decode node arrays using the schema exported for this connector."""
-        return {name: decoder.decode_many(state["nodes"][name]) for name, decoder in _NODE_DECODERS.items()}
+        return decode_graph(state, _NODE_DECODERS, EDGE_TYPES)
 
     #
     # private

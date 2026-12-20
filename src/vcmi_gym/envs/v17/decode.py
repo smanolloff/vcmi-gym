@@ -1,12 +1,14 @@
 """Decode graph feature rows using the schema exported by VCMI."""
 
-from collections.abc import Iterable
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
 from typing import NamedTuple, Protocol, Self, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from ._types import FeatureSchema
+from ._types import EdgeKey, EdgeObservation, FeatureSchema, GraphObservation
 
 
 class AttributeSpec(NamedTuple):
@@ -54,11 +56,75 @@ class AttributeSpec(NamedTuple):
         raise ValueError(f"Unknown encoding: {self.encoding}")
 
 
+def _attribute_specs(schema: FeatureSchema) -> tuple[AttributeSpec, ...]:
+    return tuple(
+        AttributeSpec(attr["name"], attr["encoding"], attr["size"], attr.get("vmax"))
+        for attr in schema["attributes"]
+    )
+
+
+def _decode_values(row: NDArray[np.float32], specs: Sequence[AttributeSpec]) -> Iterable[int | float]:
+    offset = 0
+    for spec in specs:
+        end = offset + spec.encoded_size
+        yield spec.decode(row[offset:end])
+        offset = end
+
+
+def _dump_table(rows: Sequence[tuple[str, object]]) -> None:
+    width = max(len(name) for name, _ in [("Name", "Value"), *rows])
+    print(f"{'Name':<{width}} | Value")
+    print(f"{'-' * width}-+------")
+    for name, value in rows:
+        print(f"{name:<{width}} | {value}")
+
+
+def _node_label(node: DecodedNode) -> str:
+    context = node._edge_context
+    assert context is not None, f"{type(node).__name__} was decoded without graph edges"
+    return f"{type(node).__name__}[{context[1]}]"
+
+
+class IncidentEdge(NamedTuple):
+    """A directed edge as seen from one of its endpoints."""
+
+    other: DecodedNode
+    attrs: NDArray[np.float32]
+    source: DecodedNode
+    target: DecodedNode
+    attribute_specs: tuple[AttributeSpec, ...]
+
+    def dump(self) -> None:
+        """Print the endpoints and decoded attributes in two columns."""
+        rows: list[tuple[str, object]] = [("Source", _node_label(self.source)), ("Target", _node_label(self.target))]
+        rows.extend(
+            (spec.name, value)
+            for spec, value in zip(self.attribute_specs, _decode_values(self.attrs, self.attribute_specs), strict=True)
+        )
+        _dump_table(rows)
+
+
+class _GraphContext(NamedTuple):
+    nodes: dict[str, list[DecodedNode]]
+    edges: dict[EdgeKey, EdgeObservation]
+    edge_types: dict[EdgeKey, FeatureSchema]
+
+
 class DecodedNode(Protocol):
     """Common interface of the generated named tuples."""
 
+    _edge_context: tuple[_GraphContext, int] | None
+
     @property
     def _fields(self) -> tuple[str, ...]: ...
+
+    def dump(self) -> None:
+        """Print all decoded node attributes in two columns."""
+        ...
+
+    def edges(self) -> dict[EdgeKey, list[IncidentEdge]]:
+        """Return incident edges from the observation this node was decoded from."""
+        ...
 
     @classmethod
     def decode_one(cls, row: NDArray[np.float32]) -> Self:
@@ -76,12 +142,23 @@ class DecodedNode(Protocol):
         ...
 
 
+def decode_graph(
+    observation: GraphObservation,
+    decoders: dict[str, type[DecodedNode]],
+    edge_types: dict[EdgeKey, FeatureSchema],
+) -> dict[str, list[DecodedNode]]:
+    """Decode the nodes and link each to the graph from the same observation."""
+    nodes = {name: decoder.decode_many(observation["nodes"][name]) for name, decoder in decoders.items()}
+    graph = _GraphContext(nodes, observation["edges"], edge_types)
+    for group in nodes.values():
+        for node_id, node in enumerate(group):
+            node._edge_context = (graph, node_id)
+    return nodes
+
+
 def make_node_namedtuple_class(class_name: str, node_type_dict: FeatureSchema) -> type[DecodedNode]:
     """Construct the named tuple and its decoder from the native schema."""
-    specs = [
-        AttributeSpec(attr["name"], attr["encoding"], attr["size"], attr.get("vmax"))
-        for attr in node_type_dict["attributes"]
-    ]
+    specs = _attribute_specs(node_type_dict)
     encoded_size = sum(spec.encoded_size for spec in specs)
     fields = [(spec.name, int | float) for spec in specs]
     base = NamedTuple(class_name, fields)
@@ -90,19 +167,41 @@ def make_node_namedtuple_class(class_name: str, node_type_dict: FeatureSchema) -
         row = np.asarray(row)
         if row.ndim != 1 or row.shape[0] != encoded_size:
             raise ValueError(f"Expected row of shape ({encoded_size},), got {row.shape}")
-        values: list[int | float] = []
-        offset = 0
-        for spec in specs:
-            end = offset + spec.encoded_size
-            values.append(spec.decode(row[offset:end]))
-            offset = end
-        return cls(*values)
+        return cls(*_decode_values(row, specs))
 
     def decode_many(cls: type[DecodedNode], rows: NDArray[np.float32]) -> list[DecodedNode]:
         rows = np.asarray(rows)
         if rows.ndim != 2 or rows.shape[1] != encoded_size:
             raise ValueError(f"Expected rows of shape (N, {encoded_size}), got {rows.shape}")
         return [cls.decode_one(row) for row in cast(Iterable[NDArray[np.float32]], rows)]
+
+    def dump_node(self: DecodedNode) -> None:
+        _dump_table([(spec.name, getattr(self, spec.name)) for spec in specs])
+
+    def edges(self: DecodedNode) -> dict[EdgeKey, list[IncidentEdge]]:
+        context = self._edge_context
+        assert context is not None, f"{class_name} was decoded without graph edges"
+        graph, node_id = context
+        result: dict[EdgeKey, list[IncidentEdge]] = {}
+        for key, edge in graph.edges.items():
+            src_type, _, dst_type = key
+            if class_name not in (src_type, dst_type):
+                continue
+            src, dst = edge["index"]
+            outgoing = (src == node_id) & (src_type == class_name)
+            incoming = (dst == node_id) & (dst_type == class_name)
+            indices = np.flatnonzero(outgoing | incoming)
+            if not indices.size:
+                continue
+            edge_specs = _attribute_specs(graph.edge_types[key])
+            matches = []
+            for i in indices:
+                source = graph.nodes[src_type][int(src[i])]
+                target = graph.nodes[dst_type][int(dst[i])]
+                other = target if outgoing[i] else source
+                matches.append(IncidentEdge(other, edge["attrs"][i], source, target, edge_specs))
+            result[key] = matches
+        return result
 
     def decode(cls: type[DecodedNode], rows: NDArray[np.float32]) -> DecodedNode | list[DecodedNode]:
         rows = np.asarray(rows)
@@ -114,7 +213,9 @@ def make_node_namedtuple_class(class_name: str, node_type_dict: FeatureSchema) -
             class_name,
             (base,),
             {
-                "__slots__": (),
+                "_edge_context": None,
+                "edges": edges,
+                "dump": dump_node,
                 "__attribute_specs__": specs,
                 "__encoded_size__": encoded_size,
                 "decode_one": classmethod(decode_one),

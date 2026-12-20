@@ -40,9 +40,11 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(NA::Global a) {
+        static_assert(static_cast<int>(NA::Global::_count) == 8);
         switch(a) {
         case NA::Global::BATTLE_WINNER: return "BATTLE_WINNER";
         case NA::Global::BATTLE_ROUND: return "BATTLE_ROUND";
+        case NA::Global::TOWER_DAMAGE_REL: return "TOWER_DAMAGE_REL";
         case NA::Global::HAS_UPPER_TOWER: return "HAS_UPPER_TOWER";
         case NA::Global::HAS_MIDDLE_TOWER: return "HAS_MIDDLE_TOWER";
         case NA::Global::HAS_BOTTOM_TOWER: return "HAS_BOTTOM_TOWER";
@@ -54,6 +56,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(NA::Player a) {
+        static_assert(static_cast<int>(NA::Player::_count) == 9);
         switch(a) {
         case NA::Player::BATTLE_SIDE: return "BATTLE_SIDE";
         case NA::Player::IS_ACTIVE: return "IS_ACTIVE";
@@ -70,6 +73,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(NA::Unit a) {
+        static_assert(static_cast<int>(NA::Unit::_count) == 35);
         switch(a) {
         case NA::Unit::VALUE_REL: return "VALUE_REL";
         case NA::Unit::SHOTS: return "SHOTS";
@@ -112,13 +116,12 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(NA::Hex a) {
+        static_assert(static_cast<int>(NA::Hex::_count) == 7);
         switch(a) {
         case NA::Hex::Y_COORD: return "Y_COORD";
         case NA::Hex::X_COORD: return "X_COORD";
         case NA::Hex::IS_PASSABLE: return "IS_PASSABLE";
-        case NA::Hex::IS_STOPPING: return "IS_STOPPING";
-        case NA::Hex::IS_DAMAGING_L: return "IS_DAMAGING_L";
-        case NA::Hex::IS_DAMAGING_R: return "IS_DAMAGING_R";
+
         case NA::Hex::IS_SIEGE_GATE: return "IS_SIEGE_GATE";
         case NA::Hex::IS_SIEGE_BRIDGE: return "IS_SIEGE_BRIDGE";
         case NA::Hex::IS_OBSTACLE: return "IS_OBSTACLE";
@@ -129,6 +132,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(NA::Action a) {
+        static_assert(static_cast<int>(NA::Action::_count) == 2);
         switch(a) {
         case NA::Action::ACTION_TYPE: return "ACTION_TYPE";
         case NA::Action::IS_ACTIVE: return "IS_ACTIVE";
@@ -139,6 +143,7 @@ namespace Connector::V17::Names {
 
 
     std::string Attr(EA::Global_To_Player a) {
+        static_assert(static_cast<int>(EA::Global_To_Player::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Global_To_Player attribute: " + std::to_string(EI(a)));
@@ -146,6 +151,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Player_To_Global a) {
+        static_assert(static_cast<int>(EA::Player_To_Global::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Player_To_Global attribute: " + std::to_string(EI(a)));
@@ -153,6 +159,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Global_To_Unit a) {
+        static_assert(static_cast<int>(EA::Global_To_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Global_To_Unit attribute: " + std::to_string(EI(a)));
@@ -160,6 +167,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_To_Global a) {
+        static_assert(static_cast<int>(EA::Unit_To_Global::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_To_Global attribute: " + std::to_string(EI(a)));
@@ -167,6 +175,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Global_To_Hex a) {
+        static_assert(static_cast<int>(EA::Global_To_Hex::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Global_To_Hex attribute: " + std::to_string(EI(a)));
@@ -174,6 +183,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_To_Global a) {
+        static_assert(static_cast<int>(EA::Hex_To_Global::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Hex_To_Global attribute: " + std::to_string(EI(a)));
@@ -181,6 +191,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Global_To_Action a) {
+        static_assert(static_cast<int>(EA::Global_To_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Global_To_Action attribute: " + std::to_string(EI(a)));
@@ -188,6 +199,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Player_Owns_Unit a) {
+        static_assert(static_cast<int>(EA::Player_Owns_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Player_Owns_Unit attribute: " + std::to_string(EI(a)));
@@ -195,6 +207,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_OwnedBy_Player a) {
+        static_assert(static_cast<int>(EA::Unit_OwnedBy_Player::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_OwnedBy_Player attribute: " + std::to_string(EI(a)));
@@ -202,6 +215,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_Adjacent_Hex a) {
+        static_assert(static_cast<int>(EA::Hex_Adjacent_Hex::_count) == 1);
         switch(a) {
         case EA::Hex_Adjacent_Hex::DIRECTION: return "DIRECTION";
         default:
@@ -210,6 +224,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_ActsBefore_Unit a) {
+        static_assert(static_cast<int>(EA::Unit_ActsBefore_Unit::_count) == 1);
         switch(a) {
         case EA::Unit_ActsBefore_Unit::TIMES: return "TIMES";
         default:
@@ -218,6 +233,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_MeleeDmg_Unit a) {
+        static_assert(static_cast<int>(EA::Unit_MeleeDmg_Unit::_count) == 5);
         switch(a) {
         case EA::Unit_MeleeDmg_Unit::ESTIMATED_ATTACKER_HPDIFF_REL_SELF: return "ESTIMATED_ATTACKER_HPDIFF_REL_SELF";
         case EA::Unit_MeleeDmg_Unit::ESTIMATED_ATTACKER_HPDIFF_REL_BF: return "ESTIMATED_ATTACKER_HPDIFF_REL_BF";
@@ -230,6 +246,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_ShootDmg_Unit a) {
+        static_assert(static_cast<int>(EA::Unit_ShootDmg_Unit::_count) == 5);
         switch(a) {
         case EA::Unit_ShootDmg_Unit::ESTIMATED_ATTACKER_HPDIFF_REL_SELF: return "ESTIMATED_ATTACKER_HPDIFF_REL_SELF";
         case EA::Unit_ShootDmg_Unit::ESTIMATED_ATTACKER_HPDIFF_REL_BF: return "ESTIMATED_ATTACKER_HPDIFF_REL_BF";
@@ -242,6 +259,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_Blocks_Unit a) {
+        static_assert(static_cast<int>(EA::Unit_Blocks_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_Blocks_Unit attribute: " + std::to_string(EI(a)));
@@ -249,13 +267,53 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_BlockedBy_Action a) {
+        static_assert(static_cast<int>(EA::Unit_BlockedBy_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_BlockedBy_Action attribute: " + std::to_string(EI(a)));
         }
     }
 
+    std::string Attr(EA::Hex_Stops_Unit a) {
+        static_assert(static_cast<int>(EA::Hex_Stops_Unit::_count) == 1);
+        switch(a) {
+        case EA::Hex_Stops_Unit::IS_VISIBLE: return "IS_VISIBLE";
+        default:
+            throw std::runtime_error("Names: unexpected Hex_Stops_Unit attribute: " + std::to_string(EI(a)));
+        }
+    }
+
+    std::string Attr(EA::Unit_IsStoppedBy_Hex a) {
+        static_assert(static_cast<int>(EA::Unit_IsStoppedBy_Hex::_count) == 1);
+        switch(a) {
+        case EA::Unit_IsStoppedBy_Hex::IS_VISIBLE: return "IS_VISIBLE";
+        default:
+            throw std::runtime_error("Names: unexpected Unit_IsStoppedBy_Hex attribute: " + std::to_string(EI(a)));
+        }
+    }
+
+    std::string Attr(EA::Hex_Damages_Unit a) {
+        static_assert(static_cast<int>(EA::Hex_Damages_Unit::_count) == 2);
+        switch(a) {
+        case EA::Hex_Damages_Unit::DMG_REL: return "DMG_REL";
+        case EA::Hex_Damages_Unit::IS_VISIBLE: return "IS_VISIBLE";
+        default:
+            throw std::runtime_error("Names: unexpected Hex_Damages_Unit attribute: " + std::to_string(EI(a)));
+        }
+    }
+
+    std::string Attr(EA::Unit_IsDamagedBy_Hex a) {
+        static_assert(static_cast<int>(EA::Unit_IsDamagedBy_Hex::_count) == 2);
+        switch(a) {
+        case EA::Unit_IsDamagedBy_Hex::DMG_REL: return "DMG_REL";
+        case EA::Unit_IsDamagedBy_Hex::IS_VISIBLE: return "IS_VISIBLE";
+        default:
+            throw std::runtime_error("Names: unexpected Unit_IsDamagedBy_Hex attribute: " + std::to_string(EI(a)));
+        }
+    }
+
     std::string Attr(EA::Unit_Occupies_Hex a) {
+        static_assert(static_cast<int>(EA::Unit_Occupies_Hex::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_Occupies_Hex attribute: " + std::to_string(EI(a)));
@@ -263,6 +321,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_OccupiedBy_Unit a) {
+        static_assert(static_cast<int>(EA::Hex_OccupiedBy_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Hex_OccupiedBy_Unit attribute: " + std::to_string(EI(a)));
@@ -270,6 +329,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Action_By_Unit a) {
+        static_assert(static_cast<int>(EA::Action_By_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Action_By_Unit attribute: " + std::to_string(EI(a)));
@@ -277,6 +337,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_Has_Action a) {
+        static_assert(static_cast<int>(EA::Unit_Has_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_Has_Action attribute: " + std::to_string(EI(a)));
@@ -284,6 +345,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Action_EndsAt_Hex a) {
+        static_assert(static_cast<int>(EA::Action_EndsAt_Hex::_count) == 1);
         switch(a) {
         case EA::Action_EndsAt_Hex::IS_REAR: return "IS_REAR";
         default:
@@ -292,6 +354,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_IsEndOf_Action a) {
+        static_assert(static_cast<int>(EA::Hex_IsEndOf_Action::_count) == 1);
         switch(a) {
         case EA::Hex_IsEndOf_Action::IS_REAR: return "IS_REAR";
         default:
@@ -300,6 +363,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Action_Blocks_Unit a) {
+        static_assert(static_cast<int>(EA::Action_Blocks_Unit::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Action_Blocks_Unit attribute: " + std::to_string(EI(a)));
@@ -307,6 +371,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_BecomesMeleeThreatAfter_Action a) {
+        static_assert(static_cast<int>(EA::Unit_BecomesMeleeThreatAfter_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_BecomesMeleeThreatAfter_Action attribute: " + std::to_string(EI(a)));
@@ -314,6 +379,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_BecomesShootThreatAfter_Action a) {
+        static_assert(static_cast<int>(EA::Unit_BecomesShootThreatAfter_Action::_count) == 1);
         switch(a) {
         case EA::Unit_BecomesShootThreatAfter_Action::DMG_MULT: return "DMG_MULT";
         default:
@@ -322,6 +388,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_IsMeleedBy_Action a) {
+        static_assert(static_cast<int>(EA::Unit_IsMeleedBy_Action::_count) == 1);
         switch(a) {
         case EA::Unit_IsMeleedBy_Action::IS_PRIMARY_TARGET: return "IS_PRIMARY_TARGET";
         default:
@@ -330,6 +397,7 @@ namespace Connector::V17::Names {
      }
 
     std::string Attr(EA::Unit_IsShotBy_Action a) {
+        static_assert(static_cast<int>(EA::Unit_IsShotBy_Action::_count) == 1);
         switch(a) {
         case EA::Unit_IsShotBy_Action::IS_PRIMARY_TARGET: return "IS_PRIMARY_TARGET";
         default:
@@ -338,6 +406,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_BecomesMeleeTargetAfter_Action a) {
+        static_assert(static_cast<int>(EA::Unit_BecomesMeleeTargetAfter_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Unit_BecomesMeleeTargetAfter_Action attribute: " + std::to_string(EI(a)));
@@ -345,6 +414,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Unit_BecomesShootTargetAfter_Action a) {
+        static_assert(static_cast<int>(EA::Unit_BecomesShootTargetAfter_Action::_count) == 1);
         switch(a) {
         case EA::Unit_BecomesShootTargetAfter_Action::DMG_MULT: return "DMG_MULT";
         default:
@@ -353,6 +423,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_BecomesMeleeTargetAfter_Action a) {
+        static_assert(static_cast<int>(EA::Hex_BecomesMeleeTargetAfter_Action::_count) == 0);
         switch(a) {
         default:
             throw std::runtime_error("Names: unexpected Hex_BecomesMeleeTargetAfter_Action attribute: " + std::to_string(EI(a)));
@@ -360,6 +431,7 @@ namespace Connector::V17::Names {
     }
 
     std::string Attr(EA::Hex_BecomesShootTargetAfter_Action a) {
+        static_assert(static_cast<int>(EA::Hex_BecomesShootTargetAfter_Action::_count) == 1);
         switch(a) {
         case EA::Hex_BecomesShootTargetAfter_Action::DMG_MULT: return "DMG_MULT";
         default:
