@@ -1,9 +1,5 @@
-from .vcmi_env import VcmiEnv
-# from .test_helper import TestHelper
-# from .decoder.other import HexAction
+"""Public v17 battle environment."""
 
-all = [
-    VcmiEnv,
-    # TestHelper,
-    # HexAction
-]
+from .vcmi_env import VcmiEnv
+
+__all__ = ["VcmiEnv"]

@@ -33,6 +33,7 @@ include = ["src/vcmi_gym"]
 extraPaths = ["src"]
 exclude = ["src/vcmi_gym/**/v15", "src/vcmi_gym/connectors"]
 ignore = [
+    "misc/vastai/autorent.py",
     "src/vcmi_gym/**/v15",
     "src/vcmi_gym/connectors",
     "src/vcmi_gym/tools/arena.py",
@@ -43,6 +44,7 @@ ignore = [
 line-length = 120
 include = ["src/vcmi_gym/**/*.py", "src/vcmi_gym/**/*.pyi"]
 extend-exclude = [
+    "misc/vastai/autorent.py",
     "src/vcmi_gym/**/v15",
     "src/vcmi_gym/connectors",
     "src/vcmi_gym/tools/arena.py",

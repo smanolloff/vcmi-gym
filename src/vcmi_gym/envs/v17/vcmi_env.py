@@ -1,5 +1,5 @@
 # =============================================================================
-# Copyright 2024 Simeon Manolov <s.manolloff@gmail.com>.  All rights reserved.
+# Copyright 2026 Simeon Manolov <s.manolloff@gmail.com>.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,45 +14,60 @@
 # limitations under the License.
 # =============================================================================
 
-import numpy as np
-import gymnasium as gym
-import os
+"""Gymnasium environment for one side of a VCMI graph battle."""
+
+from __future__ import annotations
+
+import math
 import random
-from typing import Optional, NamedTuple
+import warnings
+from collections.abc import Sequence
+from logging import Logger
+from typing import ClassVar, NamedTuple, Protocol, cast, override
+
+import gymnasium as gym
+import numpy as np
+from numpy.typing import NDArray
 
 from ..util import log
-from .decode import make_node_namedtuple_class
+from ._types import EdgeKey, FeatureSchema, GraphObservation
+from .decode import DecodedNode, make_node_namedtuple_class
+from .pyconnector import ACTION_TYPES, COMBAT_RESULTS, EDGE_TYPES, MAX_ROUNDS, NODE_TYPES, PyConnector, tracelog
 
-from .pyconnector import (
-    PyConnector,
-    MAX_ROUNDS,
-    NODE_TYPES,
-    EDGE_TYPES,
-    COMBAT_RESULTS,
-    ACTION_TYPES
-)
 
-TRACE = os.getenv("VCMIGYM_DEBUG", "0") == "1"
+class _GlobalNode(DecodedNode, Protocol):
+    BATTLE_WINNER: int
+    BATTLE_ROUND: int
 
-Global = make_node_namedtuple_class("Global", NODE_TYPES["Global"])
-Player = make_node_namedtuple_class("Player", NODE_TYPES["Player"])
+
+class _PlayerNode(DecodedNode, Protocol):
+    BATTLE_SIDE: int
+    IS_ACTIVE: int
+    ARMY_VALUE_NOW_REL0: int
+    ARMY_VALUE_NOW_REL: int
+    ARMY_HP_NOW_REL: int
+    VALUE_LOST_NOW_REL: int
+    DMG_RECEIVED_NOW_REL: int
+
+
+class _ActionNode(DecodedNode, Protocol):
+    ACTION_TYPE: int
+
+
+Global = cast(type[_GlobalNode], make_node_namedtuple_class("Global", NODE_TYPES["Global"]))
+Player = cast(type[_PlayerNode], make_node_namedtuple_class("Player", NODE_TYPES["Player"]))
 Unit = make_node_namedtuple_class("Unit", NODE_TYPES["Unit"])
 Hex = make_node_namedtuple_class("Hex", NODE_TYPES["Hex"])
-Action = make_node_namedtuple_class("Action", NODE_TYPES["Action"])
+Action = cast(type[_ActionNode], make_node_namedtuple_class("Action", NODE_TYPES["Action"]))
 
-
-def tracelog(func, maxlen=80):
-    if not TRACE:
-        return func
-
-    def wrapper(*args, **kwargs):
-        this = args[0]
-        this.logger.debug("Begin: %s (args=%s, kwargs=%s)" % (func.__name__, args[1:], log.trunc(repr(kwargs), maxlen)))
-        result = func(*args, **kwargs)
-        this.logger.debug("End: %s (return %s)" % (func.__name__, log.trunc(repr(result), maxlen)))
-        return result
-
-    return wrapper
+_NODE_DECODERS: dict[str, type[DecodedNode]] = {
+    "Global": Global,
+    "Player": Player,
+    "Unit": Unit,
+    "Hex": Hex,
+    "Action": Action,
+}
+type BattleInfo = dict[str, int | float | bool]
 
 
 # NOTE:
@@ -62,6 +77,8 @@ def tracelog(func, maxlen=80):
 # * -/+ 50 if term_mult=1
 #
 class RewardConfig(NamedTuple):
+    """Weights and round-penalty parameters for battle rewards."""
+
     err_exclusive: float
     step_fixed: float
     term_fixed: float
@@ -105,13 +122,15 @@ class RewardConfig(NamedTuple):
     # (i.e. even if net_value_lost=500‰, net_dmg_received=500‰ + some acc value)
     #   totals to 1500‰ * reward_term_mult = 15
     # => cap our prog to 15 as well
-    prog_base: float        # a
-    prog_trigger: int       # b
-    prog_exponent: float    # c
-    prog_limit: int         # d
+    prog_base: float  # a
+    prog_trigger: float  # b
+    prog_exponent: float  # c
+    prog_limit: float  # d
 
 
 class RewardValues(NamedTuple):
+    """Per-step reward contributions and cumulative episode totals."""
+
     step_fixed: float = 0.0
     prog: float = 0.0
     dmg_mult: float = 0.0
@@ -119,89 +138,109 @@ class RewardValues(NamedTuple):
     relval_mult: float = 0.0
 
 
-class EdgeIndexSpace(gym.spaces.Space):
-    def __init__(self, num_nodes):
-        super().__init__(shape=None, dtype=np.int64)
-        assert num_nodes > 0
-        self.max_index = num_nodes - 1
+class EdgeIndexSpace(gym.spaces.Space[NDArray[np.int64]]):
+    """Variable-length source and target index arrays."""
 
-    def sample(self, num_edges=10):
+    def __init__(self, num_nodes: int) -> None:
+        super().__init__(shape=None, dtype=np.int64)
+        assert num_nodes > 0, num_nodes
+        self.max_index: int = num_nodes - 1
+
+    @override
+    def sample(self, mask: None = None, probability: None = None, *, num_edges: int = 10) -> NDArray[np.int64]:
+        """Sample test edge endpoints without a mask."""
+        assert mask is None and probability is None
         return np.random.uniform(low=0, high=self.max_index, size=(2, num_edges)).astype(np.int64)
 
 
-# class EdgeAttrsSpace(gym.spaces.Space):
-#     def __init__(self, attrs_space):
-#         super().__init__(shape=None, dtype=attrs_space.dtype)
-#         self.attrs_space = attrs_space
+class AttrsSpace(gym.spaces.Space[NDArray[np.float32]]):
+    """Variable-length rows drawn from a fixed-width feature space."""
 
-#     def sample(self, num_edges=10):
-#         return np.stack([self.attrs_space.sample() for _ in range(num_edges)])
-
-
-class AttrsSpace(gym.spaces.Space):
-    def __init__(self, attrs_space):
+    def __init__(self, attrs_space: gym.spaces.Box) -> None:
         super().__init__(shape=None, dtype=attrs_space.dtype)
-        self.attrs_space = attrs_space
+        self.attrs_space: gym.spaces.Box = attrs_space
 
-    def sample(self, num_edges=10):
-        return np.stack([self.attrs_space.sample() for _ in range(num_edges)])
+    @override
+    def sample(self, mask: None = None, probability: None = None, *, num_edges: int = 10) -> NDArray[np.float32]:
+        """Sample feature rows without a mask."""
+        assert mask is None and probability is None
+        return cast(NDArray[np.float32], np.stack([self.attrs_space.sample() for _ in range(num_edges)]))
 
 
-class VcmiEnv(gym.Env):
-    metadata = {"render_modes": ["ansi", "rgb_array"], "render_fps": 30}
+class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
+    """Run one side of a VCMI battle with graph observations."""
 
-    VCMI_LOGLEVELS = ["trace", "debug", "info", "warn", "error"]
-    ROLES = ["attacker", "defender"]
-    OPPONENTS = ["StupidAI", "BattleAI", "VIPBot", "HARBot", "MMAI_MODEL", "MMAI_RANDOM", "OTHER_ENV"]
+    metadata: dict[str, object] = {"render_modes": ["ansi", "rgb_array"], "render_fps": 30}  # noqa: RUF012
+
+    VCMI_LOGLEVELS: ClassVar[tuple[str, ...]] = ("trace", "debug", "info", "warn", "error")
+    ROLES: ClassVar[tuple[str, ...]] = ("attacker", "defender")
+    OPPONENTS: ClassVar[tuple[str, ...]] = (
+        "StupidAI",
+        "BattleAI",
+        "VIPBot",
+        "HARBot",
+        "MMAI_MODEL",
+        "MMAI_RANDOM",
+        "OTHER_ENV",
+    )
 
     # Number of actions in v17 varies per observation => use large enough number
-    ACTION_SPACE = gym.spaces.Discrete(9999)
-    ENV_VERSION = 17
+    ACTION_SPACE: ClassVar[gym.spaces.Discrete[np.int64]] = gym.spaces.Discrete(9999)
+    ENV_VERSION: ClassVar[int] = 17
 
-    Global = Global
-    Player = Player
-    Unit = Unit
-    Hex = Hex
-    Action = Action
+    Global: ClassVar[type[_GlobalNode]] = Global
+    Player: ClassVar[type[_PlayerNode]] = Player
+    Unit: ClassVar[type[DecodedNode]] = Unit
+    Hex: ClassVar[type[DecodedNode]] = Hex
+    Action: ClassVar[type[_ActionNode]] = Action
 
     @staticmethod
-    def node_types():
+    def node_types() -> dict[str, FeatureSchema]:
+        """Return the node feature schema for the native connector."""
         return NODE_TYPES
 
     @staticmethod
-    def filtered_edge_types(ignored_edges):
-        # Guard against non-existend edge keys given
-        # Also, prevents errors when keys are lists instead of tuples
-        # (e.g. when loaded by a json config which can only store lists)
-        ignored_edge_tuple_keys = [tuple(k) for k in ignored_edges]
-        for k in ignored_edge_tuple_keys:
-            assert k in EDGE_TYPES.keys(), k
-
-        return {
-            tuple(k): v for k, v in EDGE_TYPES.items()
-            if k not in ignored_edge_tuple_keys
-        }
+    def filtered_edge_types(ignored_edges: Sequence[Sequence[str]]) -> dict[EdgeKey, FeatureSchema]:
+        """Return the edge schema after excluding configured relations."""
+        ignored_keys = {tuple(key) for key in ignored_edges}
+        assert ignored_keys <= EDGE_TYPES.keys(), ignored_keys - EDGE_TYPES.keys()
+        return {key: value for key, value in EDGE_TYPES.items() if key not in ignored_keys}
 
     @staticmethod
-    def filtered_observation_space(ignored_edges):
-        return gym.spaces.Dict({
-            "nodes": gym.spaces.Dict({
-                name: AttrsSpace(attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32))
-                for name, typeinfo in VcmiEnv.node_types().items()
-            }),
-            "edges": gym.spaces.Dict({
-                name: gym.spaces.Dict({
-                    "index": EdgeIndexSpace(num_nodes=5),
-                    "attrs": AttrsSpace(attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32))
-                })
-                for name, typeinfo in VcmiEnv.filtered_edge_types(ignored_edges).items()
-            })
-        })
+    def filtered_observation_space(ignored_edges: Sequence[Sequence[str]]) -> gym.spaces.Dict:
+        """Describe node and edge feature spaces for the selected graph schema."""
+        return gym.spaces.Dict(
+            {
+                "nodes": gym.spaces.Dict(
+                    {
+                        name: AttrsSpace(
+                            attrs_space=gym.spaces.Box(low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32)
+                        )
+                        for name, typeinfo in VcmiEnv.node_types().items()
+                    }
+                ),
+                "edges": gym.spaces.Dict(
+                    {  # pyright: ignore[reportArgumentType] - Gymnasium accepts tuple keys at runtime.
+                        name: gym.spaces.Dict(
+                            {
+                                "index": EdgeIndexSpace(num_nodes=5),
+                                "attrs": AttrsSpace(
+                                    attrs_space=gym.spaces.Box(
+                                        low=-1, high=1, shape=(typeinfo["size"],), dtype=np.float32
+                                    )
+                                ),
+                            }
+                        )
+                        for name, typeinfo in VcmiEnv.filtered_edge_types(ignored_edges).items()
+                    }
+                ),
+            }
+        )
 
     def __init__(
         self,
         mapname: str = "gym/ml-mini.vmap",
-        seed: Optional[int] = None,
+        seed: int | None = None,
         render_mode: str = "ansi",
         max_steps: int = 500,
         render_each_step: bool = False,
@@ -213,7 +252,7 @@ class VcmiEnv(gym.Env):
         vcmienv_logtag: str = "VcmiEnv-v17",
         role: str = "attacker",
         opponent: str = "StupidAI",
-        opponent_model: Optional[str] = None,
+        opponent_model: str | None = None,
         vcmi_stats_mode: str = "disabled",
         vcmi_stats_storage: str = "-",
         vcmi_stats_persist_freq: int = 100,
@@ -247,78 +286,71 @@ class VcmiEnv(gym.Env):
         allow_retreat: bool = False,
         reward_err_exclusive: float = -10,
         # Applied on every step:
-        reward_step_fixed: float = -1,          # reward = value
+        reward_step_fixed: float = -1,  # reward = value
         reward_term_fixed: float = 1,
-
         # These require BATTLE_ROUND in obs (to add in future env version)
         # See RewardConfig for more info
         reward_prog_base: float = 0.1,
         reward_prog_trigger: int = 9,
         reward_prog_exponent: float = 2,
         reward_prog_limit: float = 15,
-
         reward_dmg_mult: float = 1,
         reward_term_mult: float = 1,
         reward_relval_mult: float = 1,
-
         reward_powermod_scale: float = 1.0,
         reward_powermod_cap: float = 50,
-
-        ignored_edges: list[tuple[str, str, str]] = [],
-
+        ignored_edges: Sequence[Sequence[str]] = (),
         # If this is a secondary env in a dual-env scenario,
         # the "main" env is to be provided here.
-        main_env: Optional["VcmiEnv"] = None
-    ):
-        """
-        In a dual-env setup, env.connect() must be called manually for each env after init.
-        Example:
-
-            def env1_loop(env0, cond):
-                env1 = VcmiEnv(opponent="OTHER_ENV", other_env=env0)
-                env1.connect()
-                # env1 can now be used as a regular env
-                env1.reset()
-                obs, rew, term, trunc, info = env1.step(env1.random_action())
-                # ...
-
-            def main():
-                env0 = VcmiEnv(opponent="OTHER_ENV")
-                env1_thread = Thread(target=env1_loop, args=(env0, cond), daemon=True)
-                env1_thread.start()
-                env0.connect()
-                # env0 can now be used as a regular env
-                env0.reset()
-                obs, rew, term, trunc, info = env0.step(env0.random_action())
-                # ...
-        """
-
+        main_env: VcmiEnv | None = None,
+    ) -> None:
+        """Configure a battle; call connect manually on both sides in a dual-env setup."""
         assert vcmi_loglevel_global in self.__class__.VCMI_LOGLEVELS, vcmi_loglevel_global
         assert vcmi_loglevel_ai in self.__class__.VCMI_LOGLEVELS, vcmi_loglevel_ai
         assert role in self.__class__.ROLES, role
         assert opponent in self.__class__.OPPONENTS, f"{opponent} in {self.__class__.OPPONENTS}"
 
-        self.action_space = VcmiEnv.ACTION_SPACE
-        self.observation_space = VcmiEnv.filtered_observation_space(ignored_edges)
+        self.action_space: gym.spaces.Space[int | np.int64] = cast(
+            gym.spaces.Space[int | np.int64], VcmiEnv.ACTION_SPACE
+        )
+        space = VcmiEnv.filtered_observation_space(ignored_edges)
+        self.observation_space: gym.spaces.Space[GraphObservation] = cast(
+            gym.spaces.Space[GraphObservation], cast(object, space)
+        )
+        self._obs: GraphObservation | None = None
+        self.last_action: int | None = None
+        self.steps_this_episode: int = 0
+        self.reward: float = 0.0
+        self.reward_total: float = 0.0
+        self.rewvals: RewardValues = RewardValues()
+        self.rewvals_total: RewardValues = RewardValues()
+        self.reward_clip_abs_total: float = 0.0
+        self.reward_clip_abs_max: float = 0.0
+        self.reward_powermod_start: float = 0.0
+        self.terminated: bool = False
+        self.truncated: bool = False
+        self.gnode_start: _GlobalNode | None = None
+        self.pnodes_start: list[_PlayerNode] = []
+        self.side: int = 0 if role == "attacker" else 1
 
         # <params>
-        self.render_mode = render_mode
-        self.allow_invalid_actions = allow_invalid_actions
-        self.max_steps = max_steps
-        self.render_each_step = render_each_step
-        self.mapname = mapname
-        self.role = role
-        self.opponent = opponent
-        self.opponent_model = opponent_model
-        self.allow_retreat = allow_retreat
-        self.ignored_edges = ignored_edges
+        self.render_mode: str | None = render_mode
+        self.allow_invalid_actions: bool = allow_invalid_actions
+        self.max_steps: int = max_steps
+        self.render_each_step: bool = render_each_step
+        self.mapname: str = mapname
+        self.role: str = role
+        self.opponent: str = opponent
+        self.opponent_model: str | None = opponent_model
+        self.allow_retreat: bool = allow_retreat
+        self.ignored_edges: set[tuple[str, ...]] = {tuple(key) for key in ignored_edges}
         # </params>
 
         # accessed externally for vector env creation
-        self.vcmienv_loglevel = vcmienv_loglevel
-        self.vcmienv_logtag = vcmienv_logtag
+        self.vcmienv_loglevel: str = vcmienv_loglevel
+        self.vcmienv_logtag: str = vcmienv_logtag
 
-        self.reward_cfg = RewardConfig(
+        self.reward_cfg: RewardConfig = RewardConfig(
             err_exclusive=float(reward_err_exclusive),
             step_fixed=float(reward_step_fixed),
             term_fixed=float(reward_term_fixed),
@@ -333,9 +365,9 @@ class VcmiEnv(gym.Env):
             powermod_cap=float(reward_powermod_cap),
         )
 
-        self.logger = log.get_logger(vcmienv_logtag, vcmienv_loglevel)
+        self.logger: Logger = log.get_logger(vcmienv_logtag, vcmienv_loglevel)
         self.logger.debug("Initializing...")
-        self.main_env = main_env
+        self.main_env: VcmiEnv | None = main_env
 
         # VIP and HAR are automatic based on the opponent
         # For player, they are always False (no need to make configurable atm)
@@ -392,7 +424,7 @@ class VcmiEnv(gym.Env):
             self.opponent = "OTHER_ENV"
             self.role = "defender" if main_env.role == "attacker" else "attacker"
 
-        self.connector = PyConnector(
+        self.connector: PyConnector = PyConnector(
             loglevel=vcmienv_loglevel,
             logtag=vcmienv_logtag,
             maxlogs=100,
@@ -452,56 +484,73 @@ class VcmiEnv(gym.Env):
             self.connector.connect_as(role)
             self.reset()  # needed to init vars
 
+    @property
+    def obs(self) -> GraphObservation:
+        """Return the current observation after connecting and resetting."""
+        assert self._obs is not None, "No player observation before reset"
+        return self._obs
+
     @tracelog
-    def connect(self):
+    def connect(self) -> None:
+        """Connect and reset this side of a dual environment."""
         assert self.opponent == "OTHER_ENV"
         self.connector.connect_as(self.role)
         self.reset()  # needed to init vars
 
+    @override
     @tracelog
-    def step(self, action, fallback=False):
-        # print(".", end="", flush=True)
+    def step(
+        self, action: int | np.int64, fallback: bool = False
+    ) -> tuple[GraphObservation, float, bool, bool, BattleInfo]:
+        """Apply a local action and compute the next observation and reward."""
         if (self.terminated or self.truncated) and action != -1:
             raise Exception("Reset needed")
 
-        obs = self.filter_obs(self.connector.step(action))
-        gnode = Global.decode_one(obs["nodes"]["Global"][0])
+        local_action = int(action)
+        obs = self.filter_obs(self.connector.step(local_action))
+        gnode = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
         term = gnode.BATTLE_WINNER != COMBAT_RESULTS["NONE"]
         trunc = gnode.BATTLE_ROUND >= MAX_ROUNDS  # vcmi should have retreated
         rewvals = VcmiEnv.calc_reward(term, trunc, obs, self.pnodes_start, self.reward_powermod_start, self.reward_cfg)
         rew = sum(rewvals)
 
-        self._update_vars_after_step(action, obs, rew, term, trunc, rewvals)
+        self._update_vars_after_step(local_action, obs, rew, term, trunc, rewvals)
         self._maybe_render()
 
-        info = self.__class__.build_info(obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total)
+        info = self.__class__.build_info(
+            obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total
+        )
 
         return obs, rew, term, trunc, info
 
+    @override
     @tracelog
-    def reset(self, seed=None, options=None):
-        super().reset(seed=seed)
+    def reset(
+        self, *, seed: int | None = None, options: dict[str, object] | None = None
+    ) -> tuple[GraphObservation, BattleInfo]:
+        """Reset episode counters and return the first filtered decision."""
+        super().reset(seed=seed, options=options)
 
-        obs = self.connector.reset()
+        obs = self.filter_obs(self.connector.reset())
 
         self._reset_vars(obs)
         if self.render_each_step:
             print(self.render())
 
-        info = {
+        info: BattleInfo = {
             "side": self.side,
-            "round": Global.decode_one(obs["nodes"]["Global"][0]).BATTLE_ROUND
+            "round": Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0])).BATTLE_ROUND,
         }
 
         return obs, info
 
+    @override
     @tracelog
-    def render(self):
+    def render(self) -> str | None:
+        """Render the current battle and episode counters as text."""
         if self.render_mode == "ansi":
             return (
-                "%s\n"
-                "Step:          %-5s\n"
-                "Reward:        %-5s (total: %s)\n"
+                "%s\nStep:          %-5s\nReward:        %-5s (total: %s)\n"
                 # "Net value (%%): %-5s (total: %s)"
             ) % (
                 self.connector.render(),
@@ -512,118 +561,103 @@ class VcmiEnv(gym.Env):
                 # self.bf.enemy_stats.VALUE_LOST_ACC_REL0.v - self.bf.my_stats.VALUE_LOST_ACC_REL0.v
             )
         elif self.render_mode == "rgb_array":
-            gym.logger.warn("Rendering RGB arrays is not implemented")
+            warnings.warn("Rendering RGB arrays is not implemented", stacklevel=2)
         elif self.render_mode is None:
-            gym.logger.warn("Cannot render with no render mode set")
+            warnings.warn("Cannot render with no render mode set", stacklevel=2)
+        return None
 
+    @override
     @tracelog
-    def close(self):
+    def close(self) -> None:
+        """Close the connector and release the environment's log handlers."""
         self.logger.info("Closing env...")
 
         self.connector.shutdown()
         self.logger.info("Env closed")
-        for handler in self.logger.handlers:
+        for handler in self.logger.handlers[:]:
             self.logger.removeHandler(handler)
             handler.close()
 
-    # @staticmethod
-    # def action_text(action, obs=None, bf=None):
-    #     if action == -1:
-    #         return ""
+    def __del__(self) -> None:
+        if hasattr(self, "connector"):
+            self.close()
 
-    #     if bf is None:
-    #         bf = VcmiEnv.decode_obs(obs)
+    def filter_obs(self, obs: GraphObservation) -> GraphObservation:
+        """Remove ignored relations without modifying the connector's observation."""
+        return {**obs, "edges": {key: edge for key, edge in obs["edges"].items() if key not in self.ignored_edges}}
 
-    #     res = "Action %d: " % action
-    #     if action < 2:
-    #         res += "Wait" if action else "Retreat"
-    #     else:
-    #         hex = bf.get_hex((action - 2) // len(HEX_ACT_MAP))
-
-    #         act = list(HEX_ACT_MAP)[(action - 2) % len(HEX_ACT_MAP)]
-
-    #         if hex.stack and hex.stack.QUEUE.v[0] == 1 and act == "MOVE" and not hex.IS_REAR.v:
-    #             act = "Defend"
-
-    #         res += "%s (y=%s x=%s)" % (act, hex.Y_COORD.v, hex.X_COORD.v)
-    #     return res
-
-    def __del__(self):
-        self.close()
-
-    def filter_obs(self, obs):
-        return dict(obs, edges={
-            k: v for k, v in obs["edges"].items()
-            if k not in self.ignored_edges
-        })
-
-    def decode(self):
+    def decode(self) -> dict[str, list[DecodedNode]]:
+        """Decode every node in the current observation."""
         return self.__class__.decode_obs(self.obs)
 
-    def defend_action(self, bf=None):
+    def defend_action(self, bf: object = None) -> int:
+        """Return the local ID of the current legal defend action."""
+        del bf  # Retain the legacy argument; v17 uses the current graph.
         active_ids = self.obs["active_action_ids"]
         active_actions = Action.decode_many(self.obs["nodes"]["Action"][active_ids])
-
         return next(
             action_id
-            for action_id, action in zip(active_ids, active_actions)
+            for action_id, action in zip(cast(list[int], active_ids.tolist()), active_actions, strict=True)
             if action.ACTION_TYPE == ACTION_TYPES["DEFEND"]
         )
 
     np.set_printoptions(linewidth=10_000)
 
-    def random_action(self):
+    def random_action(self) -> int | None:
+        """Sample a legal local action unless the episode has ended."""
         if self.terminated or self.truncated:
             return None
 
-        return random.choice(self.obs["active_action_ids"])
-
-        # choice = random.choice(self.obs["active_action_ids"])
-        # print("{PY} %s; Chosen: %s {/PY}" % (self.obs["active_action_ids"], choice), flush=True)
-        # return choice
+        ids = self.obs["active_action_ids"]
+        return ids.item(random.randrange(ids.size))
 
     @staticmethod
-    def decode_obs(state):
-        return Decoder.decode(state)
+    def decode_obs(state: GraphObservation) -> dict[str, list[DecodedNode]]:
+        """Decode node arrays using the schema exported for this connector."""
+        return {name: decoder.decode_many(state["nodes"][name]) for name, decoder in _NODE_DECODERS.items()}
 
     #
     # private
     #
 
-    def _update_vars_after_step(self, action, obs, rew, term, trunc, rewvals):
+    def _update_vars_after_step(
+        self, action: int, obs: GraphObservation, rew: float, term: bool, trunc: bool, rewvals: RewardValues
+    ) -> None:
         self.last_action = action
         self.steps_this_episode += 1
-        self.obs = obs
+        self._obs = obs
         self.reward = rew
         self.reward_total += rew
         self.rewvals = rewvals
-        self.rewvals_total = RewardValues(*map(sum, zip(self.rewvals_total, rewvals)))  # element-wise sum
+        self.rewvals_total = RewardValues(
+            *(old + new for old, new in zip(self.rewvals_total, rewvals, strict=True))
+        )  # element-wise sum
         self.terminated = term
         self.truncated = trunc
 
-    def _reset_vars(self, obs):
-        gnode = Global.decode_one(obs["nodes"]["Global"][0])
+    def _reset_vars(self, obs: GraphObservation) -> None:
+        gnode = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
         pnodes = Player.decode_many(obs["nodes"]["Player"])
 
         assert pnodes[0].BATTLE_SIDE == 0, "player node are not ordered by battle side"
 
-        self.gnode_start = Global.decode_one(obs["nodes"]["Global"][0])
-        self.pnodes_start = Player.decode_many(obs["nodes"]["Player"])
+        self.gnode_start = gnode
+        self.pnodes_start = pnodes
         self.side = int(pnodes[1].IS_ACTIVE)
         self.last_action = None
         self.steps_this_episode = 0
-        self.obs = obs
+        self._obs = obs
         self.reward = 0
         self.reward_total = 0
         self.rewvals = RewardValues()
         self.rewvals_total = RewardValues()
-        self.reward_powermod_start = VcmiEnv.calc_reward_powermod(self.pnodes_start, self.reward_cfg)
         self.reward_clip_abs_total = 0
         self.reward_clip_abs_max = 0
+        self.reward_powermod_start = VcmiEnv.calc_reward_powermod(self.pnodes_start, self.reward_cfg)
         self.terminated = False
         self.truncated = False
 
-    def _maybe_render(self):
+    def _maybe_render(self) -> None:
         if self.render_each_step:
             self.render()
 
@@ -633,16 +667,21 @@ class VcmiEnv(gym.Env):
     # One-time values will be lost, put only only cumulatives/totals/etc.
     #
     @staticmethod
-    def build_info(obs, term, trunc, side, pnodes_start, steps_this_episode, rewvals_total):
-        gnode = Global.decode_one(obs["nodes"]["Global"][0])
+    def build_info(
+        obs: GraphObservation,
+        term: bool,
+        trunc: bool,
+        side: int,
+        pnodes_start: Sequence[_PlayerNode],
+        steps_this_episode: int,
+        rewvals_total: RewardValues,
+    ) -> BattleInfo:
+        """Report step metadata and final episode statistics when the battle ends."""
+        gnode = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
 
         # Performance optimization
         if not (term or trunc):
-            return dict(
-                side=side,
-                round=gnode.BATTLE_ROUND,
-                step=steps_this_episode
-            )
+            return {"side": side, "round": gnode.BATTLE_ROUND, "step": steps_this_episode}
 
         pnodes = Player.decode_many(obs["nodes"]["Player"])
 
@@ -657,18 +696,18 @@ class VcmiEnv(gym.Env):
         enemy_rel0_diff = enemy0.ARMY_VALUE_NOW_REL0 - enemy.ARMY_VALUE_NOW_REL0
         efficiency = enemy_rel0_diff - my_rel0_diff
 
-        return dict(
-            side=side,
-            round=gnode.BATTLE_ROUND,
-            step=steps_this_episode,
-            net_value=efficiency,
-            is_success=gnode.BATTLE_WINNER == side,
-            reward_step_fixed=rewvals_total.step_fixed,
-            reward_prog=rewvals_total.prog,
-            reward_dmg_mult=rewvals_total.dmg_mult,
-            reward_term_mult=rewvals_total.term_mult,
-            reward_relval_mult=rewvals_total.relval_mult,
-        )
+        return {
+            "side": side,
+            "round": gnode.BATTLE_ROUND,
+            "step": steps_this_episode,
+            "net_value": efficiency,
+            "is_success": gnode.BATTLE_WINNER == side,
+            "reward_step_fixed": rewvals_total.step_fixed,
+            "reward_prog": rewvals_total.prog,
+            "reward_dmg_mult": rewvals_total.dmg_mult,
+            "reward_term_mult": rewvals_total.term_mult,
+            "reward_relval_mult": rewvals_total.relval_mult,
+        }
 
     @staticmethod
     def calc_power_ratio(a: int, b: int) -> float:
@@ -769,7 +808,7 @@ class VcmiEnv(gym.Env):
         obs: GraphObservation,
         pnodes_start: Sequence[_PlayerNode],
         powermod_start: float,
-        cfg: RewardConfig
+        cfg: RewardConfig,
     ) -> RewardValues:
         """Evaluate reward components for the acting player's latest transition."""
         gnode = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
