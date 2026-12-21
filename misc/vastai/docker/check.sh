@@ -43,56 +43,59 @@ function http1() {
 SECONDS_CHECK=$((N_ROLLOUTS * ROLLOUT_SECONDS))
 SECONDS_TIMEOUT=$((INIT_SECONDS + SECONDS_CHECK * 2))
 
-CHECKPOINT=pdpyqkrb-1788243983
+CHECKPOINT=pdpyqkrb-benchmark
 RUN_ID=${CHECKPOINT%-*}
 
+
 function check() {
-  . ~/.simorc
-  cd /workspace/vcmi-gym
+    . ~/.simorc
+    cd /workspace/vcmi-gym
 
-  if ! [ -f data/v15/$CHECKPOINT-model-ppo.pt ]; then
-    download_checkpoint ppo $CHECKPOINT
-  fi
+    # NOTE: the benchmark model should already be in the docker image
+    mkdir -p data/v15
+    for suffix in state-default.json model-ppo.pt optimizer-default.pt scaler-default.pt; do
+        [ -f data/v15/$CHECKPOINT-$suffix ] || aws s3 cp s3://vcmi-gym/v15/models/$CHECKPOINT-$suffix data/v15/
+    done
 
-  link_checkpoint -y $CHECKPOINT $RUN_ID data/v15/
+    link_checkpoint -y $CHECKPOINT $RUN_ID data/v15/
 
-  # timeout returns:
-  #   0   command finished
-  #   124 command timed out
-  #   other = command failed
-  command="python -m vcmi_gym.rl.v15.ppo_gnn --dry-run --max-rollouts $N_ROLLOUTS --skip-eval -f data/v15/$CHECKPOINT-config.json"
-  date
-  # Temporary disable -e to capture non-0 exit statuses without aborting
-  set +e
-  output=$(timeout --foreground $SECONDS_TIMEOUT $command)
-  status=$?
-  set -e
-  date
+    # timeout returns:
+    #   0   command finished
+    #   124 command timed out
+    #   other = command failed
+    command="python -m vcmi_gym.rl.v15.ppo_gnn --dry-run --max-rollouts $N_ROLLOUTS --skip-eval -f data/v15/$CHECKPOINT-config.json --seed=1"
+    date
+    # Temporary disable -e to capture non-0 exit statuses without aborting
+    set +e
+    output=$(timeout --foreground $SECONDS_TIMEOUT $command)
+    status=$?
+    set -e
+    date
 
-  if [ $status -eq 124 ]; then
-    echo "CHECK FAILED (timeout)"
-    return $status
-  elif [ $status -ne 0 ]; then
-    echo "CHECK FAILED (error)"
-    return $status
-  fi
+    if [ $status -eq 124 ]; then
+        echo "CHECK FAILED (timeout)"
+        return $status
+    elif [ $status -ne 0 ]; then
+        echo "CHECK FAILED (error)"
+        return $status
+    fi
 
-  line=$(printf "%s" "$output" | grep '"event": "finish"') || :
-  t=$(printf "%s" "$line" | jq -e "((.message.timers.all * 100 / 5) | round) / 100")
+    line=$(printf "%s" "$output" | grep '"event": "finish"') || :
+    t=$(printf "%s" "$line" | jq -e "((.message.timers.all * 100 / 5) | round) / 100")
 
-  # -le works for integers only
-  if [ "${t%.*}" -le $ROLLOUT_SECONDS ]; then
-    echo "CHECK PASSED: t=$t (max=$ROLLOUT_SECONDS)"
-    $TAG && tmux rename-window $VASTAI_INSTANCE_ID:PASSED || :
-    $TAG && http0 PUT '{"label": "PASSED"}' || :
-    echo 1 > /workspace/.check
-  else
-    echo "CHECK FAILED: t=$t (max=$ROLLOUT_SECONDS)"
-    $TAG && tmux rename-window $VASTAI_INSTANCE_ID:FAILED || :
-    $TAG && http0 PUT '{"label": "FAILED"}' || :
-    $DEL && http0 DELETE '{}' || :
-    echo 0 > /workspace/.check
-  fi
+    # -le works for integers only
+    if [ "${t%.*}" -le $ROLLOUT_SECONDS ]; then
+        echo "CHECK PASSED: t=$t (max=$ROLLOUT_SECONDS)"
+        $TAG && tmux rename-window $VASTAI_INSTANCE_ID:PASSED || :
+        $TAG && http0 PUT '{"label": "PASSED"}' || :
+        echo 1 > /workspace/.check
+    else
+        echo "CHECK FAILED: t=$t (max=$ROLLOUT_SECONDS)"
+        $TAG && tmux rename-window $VASTAI_INSTANCE_ID:FAILED || :
+        $TAG && http0 PUT '{"label": "FAILED"}' || :
+        $DEL && http0 DELETE '{}' || :
+        echo 0 > /workspace/.check
+    fi
 }
 
 $TAG && http0 PUT '{"label": "check..."}' || :

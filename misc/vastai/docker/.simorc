@@ -94,7 +94,7 @@ function upload_checkpoint() {
             return 1
         fi
 
-        s3_dir=v15/models
+        s3_dir=v17/models
 
         files=()
         for suffix in $suffixes; do
@@ -120,7 +120,7 @@ function download_checkpoint() {
     algo=$1
     rid=${2%-*}
     tag=${2#*-}
-    s3_dir=v15/models
+    s3_dir=v17/models
 
     [ -n "$rid" -a -n "$tag" ] || { echo "Usage: download_checkpoint RUN_ID-TAG"; return 1; }
 
@@ -159,7 +159,7 @@ function download_model() {
     algo=$1
     rid=${2%-*}
     tag=${2#*-}
-    s3_dir=v15/models
+    s3_dir=v17/models
 
     [ -n "$rid" -a -n "$tag" ] || { echo "Usage: download_model RUN_ID-TAG"; return 1; }
 
@@ -175,17 +175,17 @@ function download_model() {
 }
 
 #
-# Download v15 .pt model + old onnx models for arena
+# Download v17 .pt model + old onnx models for arena
 # Example:
 #   prepare_arena zvytfdpo-202607230657
 #
 function prepare_arena() {
     download_model "$@" || return 1
-    sed -i "/^[[:space:]]*players=(/{n;s|.*|    data/v15/$2-model-$1.pt|;}" src/vcmi_gym/tools/arena.sh
+    sed -i "/^[[:space:]]*players=(/{n;s|.*|    data/v17/$2-model-$1.pt|;}" src/vcmi_gym/tools/arena.sh
 
     for checkpoint in attacker-nkjrmrsq-202509291846 defender-tukbajrv-202509241418; do
         local f=$checkpoint-stochastic.onnx
-        [ -e vcmi/Mods/mmai/models/$f ] || aws s3 cp s3://vcmi-gym/v15/models/$f vcmi/Mods/mmai/models/$f
+        [ -e vcmi/Mods/mmai/models/$f ] || aws s3 cp s3://vcmi-gym/v17/models/$f vcmi/Mods/mmai/models/$f
     done
 }
 
@@ -338,7 +338,7 @@ USAGE
     local dry_run
     echo $* | grep -- --dry-run && dry_run=true || dry_run=false
 
-    local f="data/v15/$run_id-config.json"
+    local f="data/v17/$run_id-config.json"
 
     if [ -r "$f" ] && $new_run; then
         echo "Config already exists, but this should be a new run"
@@ -350,7 +350,7 @@ USAGE
         return 1
     fi
 
-    local basecmd="python -m vcmi_gym.rl.v15.${algo}_gnn"
+    local basecmd="python -m vcmi_gym.rl.v17.${algo}_gnn"
     local newcmd="$basecmd --run-id $run_id $rest"
 
     # Resuming does not use any args except -f and (optionally) --dry-run
