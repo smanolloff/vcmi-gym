@@ -41,7 +41,7 @@ train_env_kwargs = {
 
     "reward_dmg_mult": 0,
     "reward_term_mult": 0.001,
-    "reward_relval_mult": 0.01,
+    "reward_relval_mult": 0,
     "swap_sides": 0,
 
     # ignored_edges=[],
