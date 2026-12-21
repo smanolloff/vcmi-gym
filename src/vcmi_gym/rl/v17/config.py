@@ -114,7 +114,7 @@ config = {
     "eval": {
         "interval_s": eval_interval_s,
         "env_variants": {
-            "BattleAI": {
+            "BattleAI.prebalanced": {
                 "num_vsteps": 2500,
                 "env_meta": {
                     "type": "BattleAI",
@@ -122,12 +122,20 @@ config = {
                     "kwargs": dict(eval_env_kwargs, random_heroes=1)
                 }
             },
+            "BattleAI": {
+                "num_vsteps": 2500,
+                "env_meta": {
+                    "type": "BattleAI",
+                    "num": 10,
+                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=1.0)
+                }
+            },
             "BattleAI.underdog": {
                 "num_vsteps": 2500,
                 "env_meta": {
                     "type": "BattleAI",
                     "num": 10,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1, target_mod=0.5)
+                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=0.5)
                 }
             },
             "BattleAI.favorite": {
@@ -135,7 +143,7 @@ config = {
                 "env_meta": {
                     "type": "BattleAI",
                     "num": 10,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1, target_mod=1.5)
+                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=1.5)
                 }
             },
             "VIPBot": {
