@@ -130,6 +130,14 @@ config = {
                     "kwargs": dict(eval_env_kwargs, random_heroes=1, target_mod=0.5)
                 }
             },
+            "BattleAI.favorite": {
+                "num_vsteps": 2500,
+                "env_meta": {
+                    "type": "BattleAI",
+                    "num": 10,
+                    "kwargs": dict(eval_env_kwargs, random_heroes=1, target_mod=1.5)
+                }
+            },
             "VIPBot": {
                 "num_vsteps": 2500,
                 "env_meta": {
@@ -183,8 +191,11 @@ config = {
     "train": {
         "env_metas": [
             # XXX: the total sum of all train envs must be divisible by num_vsteps * num_minibatches
-            {"type": "BattleAI", "num": 5, "kwargs": dict(train_env_kwargs)},
-            {"type": "BattleAI.underdog", "num": 5, "kwargs": dict(train_env_kwargs, target_mod=0.5)},
+            {"type": "BattleAI", "num": 2, "kwargs": dict(train_env_kwargs, target_mod=1.5)},
+            {"type": "BattleAI", "num": 2, "kwargs": dict(train_env_kwargs, target_mod=1.25)},
+            {"type": "BattleAI", "num": 2, "kwargs": dict(train_env_kwargs, target_mod=1.0)},
+            {"type": "BattleAI", "num": 2, "kwargs": dict(train_env_kwargs, target_mod=0.75)},
+            {"type": "BattleAI", "num": 2, "kwargs": dict(train_env_kwargs, target_mod=0.5)},
             {"type": "VIPBot", "num": 5, "kwargs": dict(train_env_kwargs)},
             {"type": "HARBot", "num": 5, "kwargs": dict(train_env_kwargs)},
             # {"type": "HARBot", "num": 4, "kwargs": dict(
