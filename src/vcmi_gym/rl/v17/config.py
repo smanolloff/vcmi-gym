@@ -22,7 +22,7 @@ train_env_kwargs = {
     "town_chance": 10,
     "mirror_armies": False,
     "random_armies": True,
-    "random_army_value_min": 500,
+    "random_army_value_min": 1000,
     "random_army_value_max": 250_000,
     "random_army_target_var": 30,
     "target_mod": 1.0,
@@ -114,7 +114,7 @@ config = {
     "eval": {
         "interval_s": eval_interval_s,
         "env_variants": {
-            "BattleAI.open": {
+            "BattleAI": {
                 "num_vsteps": 2500,
                 "env_meta": {
                     "type": "BattleAI",
@@ -122,7 +122,15 @@ config = {
                     "kwargs": dict(eval_env_kwargs, random_heroes=1)
                 }
             },
-            "BattleAI.vip": {
+            "BattleAI.underdog": {
+                "num_vsteps": 2500,
+                "env_meta": {
+                    "type": "BattleAI",
+                    "num": 10,
+                    "kwargs": dict(eval_env_kwargs, random_heroes=1, target_mod=0.5)
+                }
+            },
+            "VIPBot": {
                 "num_vsteps": 2500,
                 "env_meta": {
                     "type": "VIPBot",
@@ -130,7 +138,7 @@ config = {
                     "kwargs": dict(eval_env_kwargs, random_armies=True)
                 }
             },
-            "BattleAI.har": {
+            "HARBot": {
                 "num_vsteps": 2500,
                 "env_meta": {
                     "type": "HARBot",
@@ -138,63 +146,63 @@ config = {
                     "kwargs": dict(eval_env_kwargs, random_armies=True)
                 }
             },
-            "BattleAI.bank": {
-                "num_vsteps": 2500,
-                "env_meta": {
-                    "type": "HARBot",
-                    "num": 1,
-                    "kwargs": dict(
-                        eval_env_kwargs,
-                        random_armies=True,
-                        creature_bank_chance=100,
-                        uniform_chance=100,
-                        whitelist="core:griffin",
-                        opponent_whitelist="core:angel,core:pikeman",
-                        # NOTE: army values use CalculateValue() in ServePlugin.cpp
-                        random_army_value_min=7500, # 50 griffins
-                        random_army_value_max=30_000,  # 200 griffins
-                        random_army_target_var=13,  # 13% is the minimum to prevent "unbuildable army" errors
-                        opponent_target_mod=0.8,
-                        # These are always disabled on banks, set them for consistency
-                        town_chance=0,
-                        warmachine_chance=0,
-                        random_obstacles=0,
-                    )
-                }
-            },
-            "MMAI.open": {
-                "num_vsteps": 500,
-                "env_meta": {
-                    "type": "torch_model",
-                    "num": 10,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1),
-                    "model_": _dynamic_bot("pdpyqkrb", 7200)
-                }
-            }
+            # "BattleAI.bank": {
+            #     "num_vsteps": 2500,
+            #     "env_meta": {
+            #         "type": "HARBot",
+            #         "num": 1,
+            #         "kwargs": dict(
+            #             eval_env_kwargs,
+            #             random_armies=True,
+            #             creature_bank_chance=100,
+            #             uniform_chance=100,
+            #             whitelist="core:griffin",
+            #             opponent_whitelist="core:angel,core:pikeman",
+            #             random_army_value_min=17250,  # 50 griffins / 3.28 angels
+            #             random_army_value_max=69_000,  # 200 griffins / 13.13 angels
+            #             random_army_target_var=15,  # 15% is the minimum to prevent "unbuildable army" errors
+            #             opponent_target_mod=0.8,
+            #             # These are always disabled on banks, set them for consistency
+            #             town_chance=0,
+            #             warmachine_chance=0,
+            #             random_obstacles=0,
+            #         )
+            #     }
+            # },
+            # "MMAI.open": {
+            #     "num_vsteps": 500,
+            #     "env_meta": {
+            #         "type": "torch_model",
+            #         "num": 10,
+            #         "kwargs": dict(eval_env_kwargs, random_heroes=1),
+            #         "model_": _dynamic_bot("pdpyqkrb", 7200)
+            #     }
+            # }
         }
     },
     "train": {
         "env_metas": [
             # XXX: the total sum of all train envs must be divisible by num_vsteps * num_minibatches
-            {"type": "BattleAI", "num": 4, "kwargs": dict(train_env_kwargs)},
-            {"type": "VIPBot", "num": 4, "kwargs": dict(train_env_kwargs)},
-            {"type": "HARBot", "num": 4, "kwargs": dict(train_env_kwargs)},
-            {"type": "HARBot", "num": 4, "kwargs": dict(
-                train_env_kwargs,
-                creature_bank_chance=100,
-                uniform_chance=100,
-                whitelist="core:griffin",
-                opponent_whitelist="core:angel,core:pikeman",
-                random_army_value_min=7500,  # 50 griffins
-                random_army_value_max=30_000,  # 200 griffins
-                random_army_target_var=13,  # 13% is the minimum to prevent "unbuildable army" errors
-                opponent_target_mod=0.8,
-                # These are always disabled on banks, set them for consistency
-                town_chance=0,
-                warmachine_chance=0,
-                random_obstacles=0,
-            )},
-            {"type": "torch_model", "num": 4, "kwargs": dict(train_env_kwargs), "model_": _dynamic_bot("pdpyqkrb", 7200)},
+            {"type": "BattleAI", "num": 5, "kwargs": dict(train_env_kwargs)},
+            {"type": "BattleAI.underdog", "num": 5, "kwargs": dict(train_env_kwargs, target_mod=0.5)},
+            {"type": "VIPBot", "num": 5, "kwargs": dict(train_env_kwargs)},
+            {"type": "HARBot", "num": 5, "kwargs": dict(train_env_kwargs)},
+            # {"type": "HARBot", "num": 4, "kwargs": dict(
+            #     train_env_kwargs,
+            #     creature_bank_chance=100,
+            #     uniform_chance=100,
+            #     whitelist="core:griffin",
+            #     opponent_whitelist="core:angel,core:pikeman",
+            #     random_army_value_min=17250,  # 50 griffins / 3.28 angels
+            #     random_army_value_max=69_000,  # 200 griffins / 13.13 angels
+            #     random_army_target_var=15,  # 15% is the minimum to prevent "unbuildable army" errors
+            #     opponent_target_mod=0.8,
+            #     # These are always disabled on banks, set them for consistency
+            #     town_chance=0,
+            #     warmachine_chance=0,
+            #     random_obstacles=0,
+            # )},
+            # {"type": "torch_model", "num": 4, "kwargs": dict(train_env_kwargs), "model_": _dynamic_bot("pdpyqkrb", 7200)},
         ],
 
         "num_vsteps": 150,                 # num_steps = num_vsteps * num_envs
@@ -222,10 +230,10 @@ config = {
         "torch_detect_anomaly": False,
     },
     "model": {
-        "policy_head_hidden_channels": 128,
-        "value_head_hidden_channels": 128,
+        "policy_head_hidden_channels": 256,
+        "value_head_hidden_channels": 256,
         "gnn_num_layers": 3,
-        "gnn_hidden_channels": 128,
+        "gnn_hidden_channels": 256,
         "gnn_out_channels": 64,
 
         "gnn_conv_cls": "GENConv",

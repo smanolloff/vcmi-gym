@@ -517,7 +517,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-D", "--dph", type=float, default=DPH)
-    parser.add_argument("-r", "--rollout", type=int, default=27)
+    parser.add_argument("-r", "--rollout", type=int, default=45)
     parser.add_argument("-u", "--update", action="store_true")
     parser.add_argument("autoruns", nargs=argparse.REMAINDER, help="auto-run IDs (space-separated)")
     args = parser.parse_args()

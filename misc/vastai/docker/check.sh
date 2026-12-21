@@ -7,7 +7,7 @@ DEL=false    # -d
 FORCE=false  # -f
 
 INIT_SECONDS=90     # cold start (40 envs, load weights, etc.)
-ROLLOUT_SECONDS=30  # "ok" duration of 1 rollout (well-tuned 9950X needs 25s)
+ROLLOUT_SECONDS=45  # "ok" duration of 1 rollout (well-tuned 9950X needs 25s)
 N_ROLLOUTS=5
 
 while getopts "tdfi:r:n:" opt; do

@@ -35,6 +35,7 @@ from .util.misc import dig, safe_mean, timer_stats
 
 from .dual_vec_env import DualVecEnv, EnvMeta, AbstractModelLoader, VcmiEnv
 from .gnn_model import GNNModel, to_hdata_list, add_action_active_local_ids
+from .matchup_stats import MatchupStats, matchup_buckets
 
 if os.getenv("PYDEBUG", None) == "1":
     def excepthook(exc_type, exc_value, tb):
@@ -59,17 +60,17 @@ class State:
     global_episode: int = 0
     current_episode: int = 0
 
-    ep_rew_queue: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_rew_queue_100: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_rew_queue_1000: deque = field(default_factory=lambda: deque(maxlen=1000))
+    ep_rew_queue: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_rew_queue_100: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_rew_queue_1000: deque[float] = field(default_factory=lambda: deque(maxlen=1000))
 
-    ep_net_value_queue: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_net_value_queue_100: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_net_value_queue_1000: deque = field(default_factory=lambda: deque(maxlen=1000))
+    ep_net_value_queue: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_net_value_queue_100: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_net_value_queue_1000: deque[float] = field(default_factory=lambda: deque(maxlen=1000))
 
-    ep_is_success_queue: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_is_success_queue_100: deque = field(default_factory=lambda: deque(maxlen=100))
-    rollout_is_success_queue_1000: deque = field(default_factory=lambda: deque(maxlen=1000))
+    ep_is_success_queue: deque[bool] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_is_success_queue_100: deque[float] = field(default_factory=lambda: deque(maxlen=100))
+    rollout_is_success_queue_1000: deque[float] = field(default_factory=lambda: deque(maxlen=1000))
 
     volatile_checkpoint_counter: int = 0
 
@@ -106,6 +107,8 @@ class Storage:
         self.bv_rewards = torch.zeros((num_vsteps, venv.num_envs), device=device)
         self.bv_advantages = torch.zeros((num_vsteps, venv.num_envs), device=device)
         self.bv_returns = torch.zeros((num_vsteps, venv.num_envs), device=device)
+        self.bv_matchup_buckets = np.empty((num_vsteps, v), dtype=np.intp)
+        self.matchup_stats = MatchupStats()
 
 
 @dataclass
@@ -130,35 +133,35 @@ class SampleStats:
     ep_rew_term_mult_mean: float = 0.0
     ep_rew_relval_mult_mean: float = 0.0
     ep_rew_prog_mean: float = 0.0
-    num_episodes: int = 0
-    num_truncations: int = 0
+    num_episodes: float = 0  # technically int, but in MultiStats it's float
+    num_truncations: float = 0  # technically int, but in MultiStats it's float
 
 
 # Aggregated version of SampleStats with a handle
 # to the individual SampleStats variants.
 @dataclass
 class MultiStats(SampleStats):
-    variants: dict = field(default_factory=dict)
+    variants: dict[str, SampleStats] = field(default_factory=dict)
 
-    def add(self, name, stats):
+    def add(self, name: str, stats: SampleStats):
         self.variants[name] = stats
 
         if stats.num_episodes == 0:
             print("WARNING: adding SampleStats with num_episodes=0")
 
         # Don't let "empty" samples influence the mean values EXCEPT for num_episodes
-        self.num_episodes = safe_mean([v.num_episodes for v in self.variants.values()])
-        self.num_truncations = safe_mean([v.num_truncations for v in self.variants.values()])
-        self.ep_rew_mean = safe_mean([v.ep_rew_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_len_mean = safe_mean([v.ep_len_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_value_mean = safe_mean([v.ep_value_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rounds_mean = safe_mean([v.ep_rounds_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_is_success_mean = safe_mean([v.ep_is_success_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rew_step_fixed_mean = safe_mean([v.ep_rew_step_fixed_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rew_dmg_mult_mean = safe_mean([v.ep_rew_dmg_mult_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rew_term_mult_mean = safe_mean([v.ep_rew_term_mult_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rew_relval_mult_mean = safe_mean([v.ep_rew_relval_mult_mean for v in self.variants.values() if v.num_episodes > 0])
-        self.ep_rew_prog_mean = safe_mean([v.ep_rew_prog_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.num_episodes: float = safe_mean([v.num_episodes for v in self.variants.values()])
+        self.num_truncations: float = safe_mean([v.num_truncations for v in self.variants.values()])
+        self.ep_rew_mean: float = safe_mean([v.ep_rew_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_len_mean: float = safe_mean([v.ep_len_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_value_mean: float = safe_mean([v.ep_value_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rounds_mean: float = safe_mean([v.ep_rounds_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_is_success_mean: float = safe_mean([v.ep_is_success_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rew_step_fixed_mean: float = safe_mean([v.ep_rew_step_fixed_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rew_dmg_mult_mean: float = safe_mean([v.ep_rew_dmg_mult_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rew_term_mult_mean: float = safe_mean([v.ep_rew_term_mult_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rew_relval_mult_mean: float = safe_mean([v.ep_rew_relval_mult_mean for v in self.variants.values() if v.num_episodes > 0])
+        self.ep_rew_prog_mean: float = safe_mean([v.ep_rew_prog_mean for v in self.variants.values() if v.num_episodes > 0])
 
 
 class PPOModel(nn.Module):
@@ -298,10 +301,18 @@ def collect_samples(logger, model, venv, num_vsteps, storage):
 
         storage.rollout_buffer.extend(v_hdata_list)
 
-        # See notes/gym_vector.txt
+        ratios = v_info["starting_army_ratio"].copy()
+        # SAME_STEP autoreset puts the next battle's ratio in the outer info.
         if "_final_info" in v_info:
             v_done_id = np.flatnonzero(v_info["_final_info"])
             v_final_info = v_info["final_info"]
+            ratios[v_done_id] = v_final_info["starting_army_ratio"][v_done_id]
+            storage.matchup_stats.add_episodes(
+                matchup_buckets(ratios[v_done_id]),
+                v_final_info["terminal_efficiency"][v_done_id],
+                v_final_info["is_success"][v_done_id],
+                v_trunc[v_done_id],
+            )
             stats.ep_rew_mean += sum(v_final_info["episode"]["r"][v_done_id])
             stats.ep_len_mean += sum(v_final_info["episode"]["l"][v_done_id])
             stats.ep_value_mean += sum(v_final_info["net_value"][v_done_id])
@@ -315,6 +326,8 @@ def collect_samples(logger, model, venv, num_vsteps, storage):
             stats.ep_rew_dmg_mult_mean += sum(v_final_info["reward_dmg_mult"][v_done_id])
             stats.ep_rew_term_mult_mean += sum(v_final_info["reward_term_mult"][v_done_id])
             stats.ep_rew_relval_mult_mean += sum(v_final_info["reward_relval_mult"][v_done_id])
+
+        storage.bv_matchup_buckets[vstep] = matchup_buckets(ratios)
 
     assert len(storage.rollout_buffer) == num_vsteps * venv.num_envs
 
@@ -424,6 +437,7 @@ def train_model(
             delta = storage.bv_rewards[t] + train_config["gamma"] * nextvalues * nextnonterminal - storage.bv_values[t]
             storage.bv_advantages[t] = lastgaelam = delta + train_config["gamma"] * train_config["gae_lambda"] * nextnonterminal * lastgaelam
         storage.bv_returns[:] = storage.bv_advantages + storage.bv_values
+        storage.matchup_stats.add_advantages(storage.bv_matchup_buckets, storage.bv_advantages.cpu().numpy())
 
         for b in range(num_vsteps):
             for v in range(num_envs):
@@ -532,10 +546,10 @@ def train_model(
 def prepare_wandb_log(
     model,
     optimizer,
-    state,
-    train_stats,
-    train_sample_stats,
-    eval_multistats,
+    state: State,
+    train_stats: TrainStats,
+    train_sample_stats: SampleStats,
+    eval_multistats: MultiStats,
 ):
     wlog = {}
 
@@ -579,6 +593,14 @@ def prepare_wandb_log(
             + abs(eval_sample_stats.ep_rew_prog_mean)
         )
 
+        if eval_sample_stats.num_episodes > 0:
+            assert reward_abs_tot > 0
+        else:
+            assert reward_abs_tot == 0
+
+        def safe_div(a: float, b: float) -> float:
+           return a / b if b != 0 else 0
+
         wlog.update({
             f"eval/{name}/ep_rew_mean": eval_sample_stats.ep_rew_mean,
             f"eval/{name}/ep_value_mean": eval_sample_stats.ep_value_mean,
@@ -592,11 +614,11 @@ def prepare_wandb_log(
             f"eval/{name}/reward/term_mult_mean": eval_sample_stats.ep_rew_term_mult_mean,
             f"eval/{name}/reward/relval_mult_mean": eval_sample_stats.ep_rew_relval_mult_mean,
             f"eval/{name}/reward/prog_mean": eval_sample_stats.ep_rew_prog_mean,
-            f"eval/{name}/reward_rel/step_fixed": abs(eval_sample_stats.ep_rew_step_fixed_mean) / reward_abs_tot,
-            f"eval/{name}/reward_rel/dmg_mult": abs(eval_sample_stats.ep_rew_dmg_mult_mean) / reward_abs_tot,
-            f"eval/{name}/reward_rel/term_mult": abs(eval_sample_stats.ep_rew_term_mult_mean) / reward_abs_tot,
-            f"eval/{name}/reward_rel/relval_mult": abs(eval_sample_stats.ep_rew_relval_mult_mean) / reward_abs_tot,
-            f"eval/{name}/reward_rel/prog": abs(eval_sample_stats.ep_rew_prog_mean) / reward_abs_tot,
+            f"eval/{name}/reward_rel/step_fixed": safe_div(abs(eval_sample_stats.ep_rew_step_fixed_mean), reward_abs_tot),
+            f"eval/{name}/reward_rel/dmg_mult": safe_div(abs(eval_sample_stats.ep_rew_dmg_mult_mean), reward_abs_tot),
+            f"eval/{name}/reward_rel/term_mult": safe_div(abs(eval_sample_stats.ep_rew_term_mult_mean), reward_abs_tot),
+            f"eval/{name}/reward_rel/relval_mult": safe_div(abs(eval_sample_stats.ep_rew_relval_mult_mean), reward_abs_tot),
+            f"eval/{name}/reward_rel/prog": safe_div(abs(eval_sample_stats.ep_rew_prog_mean), reward_abs_tot),
         })
 
     if train_sample_stats.num_episodes > 0:
@@ -1124,6 +1146,8 @@ def main(config, loglevel, dry_run, no_wandb, seed=0, seconds_total=float("inf")
                 # logger.info("Time for wandb log")
                 wandb_log_commit_timer.reset(start=True)
                 wlog.update(aggregate_logs())
+                wlog.update(storage.matchup_stats.wandb_metrics())
+                storage.matchup_stats = MatchupStats()
                 tstats = timer_stats(timers)
                 wlog.update(tstats)
                 wlog["train_config/learning_rate"] = optimizer.param_groups[0]['lr']

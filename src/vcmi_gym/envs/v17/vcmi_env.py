@@ -518,7 +518,14 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
         self._maybe_render()
 
         info = self.__class__.build_info(
-            obs, term, trunc, self.side, self.pnodes_start, self.steps_this_episode, self.rewvals_total
+            obs,
+            term,
+            trunc,
+            self.side,
+            self.pnodes_start,
+            self.steps_this_episode,
+            self.rewvals_total,
+            self.reward_powermod_start,
         )
 
         return obs, rew, term, trunc, info
@@ -539,6 +546,8 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
 
         info: BattleInfo = {
             "side": self.side,
+            "starting_army_ratio": self.pnodes_start[self.side].ARMY_VALUE_NOW_REL0
+            / self.pnodes_start[1 - self.side].ARMY_VALUE_NOW_REL0,
             "round": Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0])).BATTLE_ROUND,
         }
 
@@ -585,7 +594,6 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
     def filter_obs(self, obs: GraphObservation) -> GraphObservation:
         """Remove ignored relations without modifying the connector's observation."""
         return {**obs, "edges": {key: edge for key, edge in obs["edges"].items() if key not in self.ignored_edges}}
-
 
     def decode(self) -> dict[str, list[DecodedNode]]:
         """Decode every node in the current observation."""
@@ -676,13 +684,19 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
         pnodes_start: Sequence[_PlayerNode],
         steps_this_episode: int,
         rewvals_total: RewardValues,
+        powermod_start: float,
     ) -> BattleInfo:
         """Report step metadata and final episode statistics when the battle ends."""
         gnode = Global.decode_one(cast(NDArray[np.float32], obs["nodes"]["Global"][0]))
 
-        # Performance optimization
+        info: BattleInfo = {
+            "side": side,
+            "round": gnode.BATTLE_ROUND,
+            "step": steps_this_episode,
+            "starting_army_ratio": pnodes_start[side].ARMY_VALUE_NOW_REL0 / pnodes_start[1 - side].ARMY_VALUE_NOW_REL0,
+        }
         if not (term or trunc):
-            return {"side": side, "round": gnode.BATTLE_ROUND, "step": steps_this_episode}
+            return info
 
         pnodes = Player.decode_many(obs["nodes"]["Player"])
 
@@ -698,10 +712,9 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
         efficiency = enemy_rel0_diff - my_rel0_diff
 
         return {
-            "side": side,
-            "round": gnode.BATTLE_ROUND,
-            "step": steps_this_episode,
+            **info,
             "net_value": efficiency,
+            "terminal_efficiency": VcmiEnv._terminal_efficiency(me, enemy, me0, enemy0, trunc, powermod_start),
             "is_success": gnode.BATTLE_WINNER == side,
             "reward_step_fixed": rewvals_total.step_fixed,
             "reward_prog": rewvals_total.prog,
@@ -848,16 +861,7 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
             else:
                 term_fixed = -cfg.term_fixed
 
-            my_start = me0.ARMY_VALUE_NOW_REL0
-            enemy_start = enemy0.ARMY_VALUE_NOW_REL0
-            ratio = VcmiEnv.calc_power_ratio(my_start, enemy_start)
-            # The loser is wiped out; the ratio encodes the winner's loss fraction.
-            expected_my_loss = my_start / max(1.0, ratio)
-            expected_enemy_loss = enemy_start * min(1.0, ratio)
-
-            my_loss = my_start if trunc else my_start - me.ARMY_VALUE_NOW_REL0
-            enemy_loss = enemy_start - enemy.ARMY_VALUE_NOW_REL0
-            efficiency = powermod_start * (enemy_loss - expected_enemy_loss) - (my_loss - expected_my_loss)
+            efficiency = VcmiEnv._terminal_efficiency(me, enemy, me0, enemy0, trunc, powermod_start)
             term_reward = term_fixed + cfg.term_mult * efficiency
 
         return RewardValues(
@@ -867,3 +871,18 @@ class VcmiEnv(gym.Env[GraphObservation, int | np.int64]):
             term_mult=term_reward,
             relval_mult=net_value * cfg.relval_mult,
         )
+
+    @staticmethod
+    def _terminal_efficiency(
+        me: _PlayerNode, enemy: _PlayerNode, me0: _PlayerNode, enemy0: _PlayerNode, trunc: bool, powermod: float
+    ) -> float:
+        my_start = me0.ARMY_VALUE_NOW_REL0
+        enemy_start = enemy0.ARMY_VALUE_NOW_REL0
+        ratio = VcmiEnv.calc_power_ratio(my_start, enemy_start)
+        # The loser is wiped out; the ratio encodes the winner's loss fraction.
+        expected_my_loss = my_start / max(1.0, ratio)
+        expected_enemy_loss = enemy_start * min(1.0, ratio)
+
+        my_loss = my_start if trunc else my_start - me.ARMY_VALUE_NOW_REL0
+        enemy_loss = enemy_start - enemy.ARMY_VALUE_NOW_REL0
+        return powermod * (enemy_loss - expected_enemy_loss) - (my_loss - expected_my_loss)
