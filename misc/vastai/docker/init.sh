@@ -73,9 +73,9 @@ EOF
     ################################################
     ### Cron
     ################################################
-    cat <<-EOF
-0 0 * * * root /workspace/vcmi-gym/misc/vastai/docker/cleanup.sh 48 /workspace/vcmi-gym/data/v15 >> /root/cleanup.log' > /etc/cron.d/cleanup
-0 0 * * * root /workspace/vcmi-gym/misc/vastai/docker/cleanup.sh 48 /workspace/vcmi-gym/wandb >> /root/cleanup.log' > /etc/cron.d/cleanup
+    cat <<-EOF > /etc/cron.d/cleanup
+0 0 * * * root /workspace/vcmi-gym/misc/vastai/docker/cleanup.sh 48 /workspace/vcmi-gym/data/v15 >> /root/cleanup.log
+0 0 * * * root /workspace/vcmi-gym/misc/vastai/docker/cleanup.sh 48 /workspace/vcmi-gym/wandb >> /root/cleanup.log
 EOF
     chmod 644 /etc/cron.d/cleanup
     service cron restart

@@ -36,8 +36,8 @@ RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
     && mkdir -p "$ONNXRUNTIME_ROOT" \
     && curl -fsSL "$ONNXRUNTIME_URL" | tar -xzv --strip-components=1 -C "$ONNXRUNTIME_ROOT" \
     && for suffix in config.json state-default.json model-ppo.pt optimizer-default.pt scaler-default.pt; do \
-        aws s3 cp s3://vcmi-gym/v15/models/pdpyqkrb-benchmark-$suffix data/v15/; \
-        ln -s pdpyqkrb-benchmark-$suffix data/v15/pdpyqkrb-$suffix; \
+        aws s3 cp s3://vcmi-gym/v15/models/pdpspars-benchmark-$suffix data/v15/; \
+        ln -s pdpspars-benchmark-$suffix data/v15/pdpspars-$suffix; \
     done \
     && curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" \
     && unzip awscliv2.zip -d /root \
