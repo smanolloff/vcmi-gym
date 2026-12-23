@@ -43,7 +43,7 @@ function http1() {
 SECONDS_CHECK=$((N_ROLLOUTS * ROLLOUT_SECONDS))
 SECONDS_TIMEOUT=$((INIT_SECONDS + SECONDS_CHECK * 2))
 
-CHECKPOINT=pdpyqkrb-benchmark
+CHECKPOINT=pdpspars-benchmark
 RUN_ID=${CHECKPOINT%-*}
 
 

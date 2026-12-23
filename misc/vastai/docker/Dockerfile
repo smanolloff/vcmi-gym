@@ -25,7 +25,7 @@ COPY . .
 
 RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
     --mount=type=secret,id=aws_secret_key,env=AWS_SECRET_ACCESS_KEY \
-    set -e \
+    set -xe \
     && ln -s /workspace/vcmi-gym/misc/vastai/docker/.vimrc /root/ \
     && ln -s /workspace/vcmi-gym/misc/vastai/docker/.tmux.conf /root/ \
     && ln -s /workspace/vcmi-gym/misc/vastai/docker/.gitconfig /root/ \
@@ -35,14 +35,6 @@ RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
     && mkdir -p data/v15 \
     && mkdir -p "$ONNXRUNTIME_ROOT" \
     && curl -fsSL "$ONNXRUNTIME_URL" | tar -xzv --strip-components=1 -C "$ONNXRUNTIME_ROOT" \
-    && for suffix in config.json state-default.json model-ppo.pt optimizer-default.pt scaler-default.pt; do \
-        aws s3 cp s3://vcmi-gym/v15/models/pdpspars-benchmark-$suffix data/v15/; \
-        ln -s pdpspars-benchmark-$suffix data/v15/pdpspars-$suffix; \
-    done \
-    && mkdir -p vcmi/Mods/mmai/models; \
-    && for model in attacker-pdpspars-202610132318.onnx defender-zvyspars-202610152155.onnx; do \
-        curl -LO --output-dir vcmi/Mods/mmai/models https://github.com/smanolloff/vcmi-gym/releases/download/v2.1/$model; \
-    done \
     && curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" \
     && unzip awscliv2.zip -d /root \
     && rm awscliv2.zip \
@@ -62,6 +54,20 @@ RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
     && cd .. \
     && make vastai-build-connector \
     && pip cache purge
+
+# Run these in a separate step as they might be updated frequently
+# (also, s3 cp needs awscli)
+RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
+    --mount=type=secret,id=aws_secret_key,env=AWS_SECRET_ACCESS_KEY \
+    set -xe \
+    for suffix in config.json state-default.json model-ppo.pt optimizer-default.pt scaler-default.pt; do \
+        aws s3 cp s3://vcmi-gym/v15/models/pdpspars-benchmark-$suffix data/v15/; \
+        ln -s pdpspars-benchmark-$suffix data/v15/pdpspars-$suffix; \
+    done \
+    && mkdir -p vcmi/Mods/mmai/models; \
+    && for model in attacker-pdpspars-202610132318.onnx defender-zvyspars-202610152155.onnx; do \
+        curl -LO --output-dir vcmi/Mods/mmai/models https://github.com/smanolloff/vcmi-gym/releases/download/v2.1/$model; \
+    done
 
 #
 # NOTE:
