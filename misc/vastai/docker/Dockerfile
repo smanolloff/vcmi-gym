@@ -39,8 +39,9 @@ RUN --mount=type=secret,id=aws_access_key,env=AWS_ACCESS_KEY_ID \
         aws s3 cp s3://vcmi-gym/v15/models/pdpspars-benchmark-$suffix data/v15/; \
         ln -s pdpspars-benchmark-$suffix data/v15/pdpspars-$suffix; \
     done \
+    && mkdir -p vcmi/Mods/mmai/models; \
     && for model in attacker-pdpspars-202610132318.onnx defender-zvyspars-202610152155.onnx; do \
-        curl -LO --output-dir data/v15 https://github.com/smanolloff/vcmi-gym/releases/download/v2.1/$model; \
+        curl -LO --output-dir vcmi/Mods/mmai/models https://github.com/smanolloff/vcmi-gym/releases/download/v2.1/$model; \
     done \
     && curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip" \
     && unzip awscliv2.zip -d /root \

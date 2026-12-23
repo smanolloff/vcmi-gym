@@ -175,7 +175,7 @@ config = {
                     "kwargs": dict(
                         eval_env_kwargs,
                         role="attacker",
-                        opponent_model="data/v15/defender-zvyspars-202610152155.onnx"
+                        opponent_model="MMAI/models/defender-zvyspars-202610152155.onnx"
                     ),
                 }
             },
@@ -187,7 +187,7 @@ config = {
                     "kwargs": dict(
                         eval_env_kwargs,
                         role="defender",
-                        opponent_model="data/v15/attacker-pdpspars-202610132318.onnx"
+                        opponent_model="MMAI/models/attacker-pdpspars-202610132318.onnx"
                     ),
                 }
             },
