@@ -224,13 +224,11 @@ class ModelLoader(AbstractModelLoader):
         # Migrate old-style configs to new env_metas
         if "env" in config["train"]:
             self.ignored_edges = config["train"]["env"]["kwargs"]["ignored_edges"]
-            loaded_role = config["train"]["env"]["kwargs"]["role"]
-            assert loaded_role == self.role, f"{loaded_role} == {self.role}"
+            loaded_roles = {config["train"]["env"]["kwargs"]["role"]}
         else:
             self.ignored_edges = config["train"]["env_metas"][0]["kwargs"]["ignored_edges"]
-            for em in config["train"]["env_metas"]:
-                loaded_role = em["kwargs"]["role"]
-                assert loaded_role == self.role, f"{loaded_role} == {self.role}"
+            loaded_roles = {em["kwargs"]["role"] for em in config["train"]["env_metas"] if em["num"] > 0}
+        assert self.role in loaded_roles, f"Opponent role {self.role!r} not in checkpoint roles {sorted(loaded_roles)}"
 
     # This function will be called from within another process
     # (referenced non-local objects must be serializable for IPC).
@@ -248,6 +246,18 @@ class ModelLoader(AbstractModelLoader):
 
         weights = self.__class__.migrate_edge_key_typos(weights)
         self.model.load_state_dict(weights, strict=True)
+
+    def get_model(self):
+        return self.model
+
+
+class SnapshotModelLoader(AbstractModelLoader):
+    def __init__(self, model, state_dict):
+        self.model = model.eval().requires_grad_(False)
+        self.load(state_dict)
+
+    def load(self, state_dict):
+        self.model.load_state_dict(state_dict)
 
     def get_model(self):
         return self.model
@@ -776,66 +786,15 @@ def main(config, loglevel, dry_run, no_wandb, seed=0, seconds_total=float("inf")
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
 
-    loader_infos = []
-    train_env_metas = []
-
-    for env_meta_dict in train_config["env_metas"]:
-        if env_meta_dict["type"] == "torch_model":
-            assert "model_" in env_meta_dict, env_meta_dict
-            model_loader_info = init_model_loader_info(env_meta_dict["kwargs"], env_meta_dict["model_"], checkpoint_config, config["run"]["out_dir"], logger, dry_run, device)
-            env_meta_dict = env_meta_dict.copy()  # will modify it => use a copy
-            env_meta_dict["model_loader"] = model_loader_info.model_loader
-            del env_meta_dict["model_"]
-            loader_infos.append(model_loader_info)
-        train_env_metas.append(EnvMeta(**env_meta_dict))
-
-    train_venv = DualVecEnv(
-        seed=seed or random.randint(1, (2**30)-1),  # leave some room to add i (see DualVecEnv)
-        env_metas=train_env_metas,
-        logprefix="train-",
-    )
-
-    logger.info("Initialized %d train envs (%s)" % (train_venv.num_envs, [(em.type, em.num) for em in train_env_metas]))
-
-    eval_venv_variants = {}
-    for name, envcfg in eval_config["env_variants"].items():
-        # Blind guess for the time ot takes to complete 1 training cycle
-        # i.e. one cycle of collect_samples() + train_model()
-        # Real value depends on num_steps, num_envs, opponent & hardware
-        assert envcfg["env_meta"]["kwargs"]["user_timeout"] >= config["eval"]["interval_s"] + 300
-        env_meta_dict = envcfg["env_meta"]
-
-        if env_meta_dict["type"] == "torch_model":
-            assert "model_" in env_meta_dict
-            model_loader_info = init_model_loader_info(env_meta_dict["kwargs"], env_meta_dict["model_"], checkpoint_config, config["run"]["out_dir"], logger, dry_run, device)
-            env_meta_dict = env_meta_dict.copy()  # will modify it => use a copy
-            env_meta_dict["model_loader"] = model_loader_info.model_loader
-            del env_meta_dict["model_"]
-            loader_infos.append(model_loader_info)
-
-        eval_env_meta = EnvMeta(**env_meta_dict)
-        eval_venv_variant = DualVecEnv(
-            seed=seed or random.randint(1, (2**30)-1),  # leave some room to add i (see DualVecEnv)
-            env_metas=[eval_env_meta],
-            logprefix=f"eval/{name}-",
-        )
-
-        eval_venv_variants[name] = eval_venv_variant
-        logger.info("Initialized %d eval envs (variant '%s')" % (eval_venv_variant.num_envs, name))
-
-    num_envs = train_venv.num_envs
-    num_steps = train_config["num_vsteps"] * num_envs
-    batch_size = int(num_steps)
-    assert batch_size % train_config["num_minibatches"] == 0, f"{batch_size} % {train_config['num_minibatches']} == 0"
-    storage = Storage(train_venv, train_config["num_vsteps"], torch.device("cpu"))  # force storage on cpu
     state = State()
-
-    model = PPOModel(
+    ignored_edges = train_config["env_metas"][0]["kwargs"]["ignored_edges"]
+    make_model = partial(
+        PPOModel,
         node_types=VcmiEnv.node_types(),
-        edge_types=VcmiEnv.filtered_edge_types(config["train"]["env_metas"][0]["kwargs"]["ignored_edges"]),
+        edge_types=VcmiEnv.filtered_edge_types(ignored_edges),
         config=config["model"],
-        device=device
     )
+    model = make_model(device=device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     optimizer.param_groups[0].setdefault("initial_lr", learning_rate)
@@ -876,6 +835,66 @@ def main(config, loglevel, dry_run, no_wandb, seed=0, seconds_total=float("inf")
 
         state.resumes += 1
         logger.info("Resumes: %d" % state.resumes)
+
+    loader_infos = []
+    train_env_metas = []
+    snapshot_loader = None
+    self_play = train_config.get("self_play", {})
+    refresh_rollouts = self_play.get("refresh_rollouts", 20)
+    assert isinstance(refresh_rollouts, int) and refresh_rollouts >= 0, f"Invalid refresh_rollouts: {refresh_rollouts}"
+
+    for env_meta_dict in train_config["env_metas"]:
+        if env_meta_dict["type"] == "torch_model":
+            env_meta_dict = env_meta_dict.copy()
+            modelcfg = env_meta_dict.pop("model_")
+            if modelcfg["type"] == "in_memory":
+                assert env_meta_dict["kwargs"]["ignored_edges"] == ignored_edges, "Self-play requires matching ignored_edges"
+                if env_meta_dict["num"] > 0 and snapshot_loader is None:
+                    opponent_device = self_play.get("device", "learner")
+                    opponent_device = device if opponent_device == "learner" else torch.device(opponent_device)
+                    snapshot_loader = SnapshotModelLoader(make_model(device=opponent_device), model.state_dict())
+                    logger.info(f"Initialized self-play snapshot on {opponent_device}, refresh_rollouts={refresh_rollouts}")
+                env_meta_dict["model_loader"] = snapshot_loader
+            else:
+                loader_info = init_model_loader_info(env_meta_dict["kwargs"], modelcfg, checkpoint_config, config["run"]["out_dir"], logger, dry_run, device)
+                env_meta_dict["model_loader"] = loader_info.model_loader
+                loader_infos.append(loader_info)
+        train_env_metas.append(EnvMeta(**env_meta_dict))
+
+    train_venv = DualVecEnv(
+        seed=seed or random.randint(1, (2**30)-1),  # leave some room to add i (see DualVecEnv)
+        env_metas=train_env_metas,
+        logprefix="train-",
+    )
+
+    logger.info("Initialized %d train envs (%s)" % (train_venv.num_envs, [(em.type, em.num) for em in train_env_metas]))
+
+    eval_venv_variants = {}
+    for name, envcfg in eval_config["env_variants"].items():
+        assert envcfg["env_meta"]["kwargs"]["user_timeout"] >= eval_config["interval_s"] + 300
+        env_meta_dict = envcfg["env_meta"]
+
+        if env_meta_dict["type"] == "torch_model":
+            env_meta_dict = env_meta_dict.copy()
+            modelcfg = env_meta_dict.pop("model_")
+            loader_info = init_model_loader_info(env_meta_dict["kwargs"], modelcfg, checkpoint_config, config["run"]["out_dir"], logger, dry_run, device)
+            env_meta_dict["model_loader"] = loader_info.model_loader
+            loader_infos.append(loader_info)
+
+        env_meta = EnvMeta(**env_meta_dict)
+        eval_venv_variant = DualVecEnv(
+            seed=seed or random.randint(1, (2**30)-1),  # leave some room to add i (see DualVecEnv)
+            env_metas=[env_meta],
+            logprefix=f"eval/{name}-",
+        )
+
+        eval_venv_variants[name] = eval_venv_variant
+        logger.info("Initialized %d eval envs (variant '%s')" % (eval_venv_variant.num_envs, name))
+
+    num_envs = train_venv.num_envs
+    batch_size = train_config["num_vsteps"] * num_envs
+    assert batch_size % train_config["num_minibatches"] == 0, f"{batch_size} % {train_config['num_minibatches']} == 0"
+    storage = Storage(train_venv, train_config["num_vsteps"], torch.device("cpu"))  # force storage on cpu
 
     if no_wandb:
         from unittest.mock import Mock
@@ -1091,6 +1110,10 @@ def main(config, loglevel, dry_run, no_wandb, seed=0, seconds_total=float("inf")
                         # Add resumes to filename to prevent overwriting pre-crash best results
                         # (functions in init.sh expect  alphanumeric tags => no separator)
                         save_fn(s3_config=None, tag=f"best{state.resumes}")
+
+            if snapshot_loader is not None and refresh_rollouts and state.current_rollout > 0 and state.current_rollout % refresh_rollouts == 0:
+                train_venv.reload_model(model.state_dict(), model_loader=snapshot_loader)
+                logger.info(f"Refreshed self-play snapshot after {state.current_rollout} rollouts")
 
             with timers["sample"], torch.no_grad(), autocast_ctx(True):
                 model.eval()

@@ -74,11 +74,7 @@ def tracelog(func, maxlen=80):
 
 class AbstractModelLoader(ABC):
     @abstractmethod
-    def configure(self, config_file: str):
-        ...
-
-    @abstractmethod
-    def load(self, weights_file: str):
+    def load(self, *args, **kwargs):
         ...
 
     @abstractmethod
@@ -307,24 +303,24 @@ class DualEnvController():
                     self.env_states.fill(EnvState.UNSET)
                     continue
 
-                model = self.model_loader.get_model()
-                if model is None or model is False:
-                    raise RuntimeError("DualEnvController requires model_loader.get_model() to return a loaded model")
-
                 b_obs = [self._obs_from_shm(env_id) for env_id in ids]
 
-                with torch.inference_mode():
+                with self.reload_lock, torch.inference_mode():
+                    model = self.model_loader.get_model()
+                    if model is None or model is False:
+                        raise RuntimeError("DualEnvController requires model_loader.get_model() to return a loaded model")
                     b_done = torch.zeros(len(ids), dtype=torch.bool)
                     hdata = getattr(Batch.from_data_list(to_hdata_list(b_obs, b_done)), "to")(self._model_device(model))
                     add_action_active_local_ids(hdata)
                     action, _logprob, _entropy = self._model_policy(model).forward_policy(hdata)
+                    actions = action.cpu().numpy()
 
-                    with self.controller_act_cond:
-                        self.env_actions[ids] = action.cpu().numpy()
-                        self.logger.debug(f"self.env_states[{ids}] = {EnvState.UNSET}")
-                        self.env_states[ids] = EnvState.UNSET
-                        self.logger.debug("controller_act_cond.notify_all()")
-                        self.controller_act_cond.notify_all()
+                with self.controller_act_cond:
+                    self.env_actions[ids] = actions
+                    self.logger.debug(f"self.env_states[{ids}] = {EnvState.UNSET}")
+                    self.env_states[ids] = EnvState.UNSET
+                    self.logger.debug("controller_act_cond.notify_all()")
+                    self.controller_act_cond.notify_all()
 
     def reload_model(self, *args, **kwargs):
         self.raise_if_thread_failed()
@@ -332,7 +328,7 @@ class DualEnvController():
         if not self.model_loader:
             return
 
-        with self.controller_act_cond:
+        with self.reload_lock:
             self.model_loader.load(*args, **kwargs)
 
         self.raise_if_thread_failed()
@@ -635,7 +631,10 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
     ):
         num_envs_total = sum(em.num for em in env_metas)
         assert num_envs_total > 0, f"{num_envs_total} > 0"
-        assert seed >= 0 and seed <= (2**31 - 1 - num_envs_total)
+        configured_seeds = {em.kwargs["seed"] for em in env_metas if em.num > 0 and em.kwargs.get("seed") is not None}
+        assert len(configured_seeds) <= 1, f"Conflicting base seeds in one vector env: {configured_seeds}"
+        base_seed = next(iter(configured_seeds), seed)
+        assert 0 <= base_seed <= 2**31 - num_envs_total, f"Invalid base seed {base_seed} for {num_envs_total} envs"
 
         # AsyncVectorEnv creates a dummy_env() in the main process just to
         # extract metadata, which causes VCMI init pid error afterwards
@@ -648,37 +647,41 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
             close=lambda: None
         )
 
-        self.controller = None
-        have_torch_model_envmeta = False
+        self.controllers = {}
+        model_env_counts = {}
+        model_env_offsets = {}
+        for em in env_metas:
+            if em.type == "torch_model" and em.num > 0:
+                model_env_counts[em.model_loader] = model_env_counts.get(em.model_loader, 0) + em.num
         env_creators = []
 
         for ienv, em in enumerate(env_metas):
             if em.num == 0:
                 continue
 
-            print(f"[{em.type}] num={em.num} seed=({seed}+i) kwargs={dict(em.kwargs, **em.kwargs)}")
+            group_seed = base_seed + len(env_creators)
+            print(f"[{em.type}] num={em.num} seed=({group_seed}+i) kwargs={em.kwargs}")
 
             if em.type in ["StupidAI", "BattleAI", "VIPBot", "HARBot"]:
                 # Avoid late binding via a "opponent" arg with default value
-                def creator(i, ienv=ienv, em=em):
-                    print(f"[{em.type}.{i}] seed={seed + i}")
+                def creator(i, worker_seed, ienv=ienv, em=em):
+                    print(f"[{em.type}.{i}] seed={worker_seed}")
                     return VcmiEnv(
-                        **dict(em.kwargs, seed=seed + i, **em.kwargs),
+                        **dict(em.kwargs, seed=worker_seed),
                         opponent=em.type,
                         vcmienv_logtag=f"{logprefix}env.{ienv}.{i}"
                     )
             elif em.type == "onnx_model":
                 assert em.kwargs["opponent_model"] is not None, "opponent_model is required for onnx_model envs"
-                def creator(i, ienv=ienv, em=em):
-                    print(f"[{em.type}.{i}] seed={seed + i}")
+                def creator(i, worker_seed, ienv=ienv, em=em):
+                    print(f"[{em.type}.{i}] seed={worker_seed}")
                     return VcmiEnv(
-                        **dict(em.kwargs, seed=seed + i, **em.kwargs),
+                        **dict(em.kwargs, seed=worker_seed),
                         opponent="MMAI_MODEL",
                         vcmienv_logtag=f"{logprefix}env.{ienv}.{i}"
                     )
             elif em.type == "torch_model":
-                assert not have_torch_model_envmeta, "there can be at most 1 DualVecEnv of type torch_model"
-                have_torch_model_envmeta = True
+
                 assert em.model_loader is not None, "model_loader is required for torch_model envs"
 
                 # Test model exists early; otherwise the controller would block the bot side later.
@@ -693,14 +696,19 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
                 # => the two timeouts must match
                 assert user_timeout == vcmi_timeout, f"user_timeout and vcmi_timeout must match: {user_timeout} <> {vcmi_timeout}"
 
-                controller = DualEnvController(
-                    em.num,
-                    em.model_loader,
-                    loglevel=em.kwargs.get("vcmienv_loglevel", "INFO"),
-                    logprefix=logprefix,
-                )
-                self.controller = controller
-                controller.start()
+                loader = em.model_loader
+                if loader not in self.controllers:
+                    controller = DualEnvController(
+                        model_env_counts[loader],
+                        loader,
+                        loglevel=em.kwargs.get("vcmienv_loglevel", "INFO"),
+                        logprefix=f"{logprefix}model.{ienv}.",
+                    )
+                    self.controllers[loader] = controller
+                    controller.start()
+                controller = self.controllers[loader]
+                offset = model_env_offsets.get(loader, 0)
+                model_env_offsets[loader] = offset + em.num
 
                 shm_names_nodes = {
                     name: {
@@ -720,48 +728,37 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
                     for key, ipc in controller.ipc_edges.items()
                 }
 
-                node_names = controller.node_names
-                edge_keys = controller.edge_keys
-                controller_env_cond = controller.controller_env_cond
-                controller_act_cond = controller.controller_act_cond
-                shm_name_states = controller.shm_states.name
-                shm_name_actions = controller.shm_actions.name
-                shm_name_num_nodes = controller.shm_num_nodes.name
-                shm_name_num_edges = controller.shm_num_edges.name
-                shm_name_num_active_action_ids = controller.shm_num_active_action_ids.name
-                shm_name_active_action_ids = controller.shm_active_action_ids.name
+                wrapper_kwargs = dict(
+                    num_envs=controller.num_envs,
+                    node_names=controller.node_names,
+                    edge_keys=controller.edge_keys,
+                    controller_env_cond=controller.controller_env_cond,
+                    controller_act_cond=controller.controller_act_cond,
+                    shm_name_states=controller.shm_states.name,
+                    shm_name_actions=controller.shm_actions.name,
+                    shm_name_num_nodes=controller.shm_num_nodes.name,
+                    shm_name_num_edges=controller.shm_num_edges.name,
+                    shm_name_num_active_action_ids=controller.shm_num_active_action_ids.name,
+                    shm_name_active_action_ids=controller.shm_active_action_ids.name,
+                    shm_names_nodes=shm_names_nodes,
+                    shm_names_edges=shm_names_edges,
+                    logprefix=logprefix,
+                )
 
-                def creator(i, ienv=ienv, em=em):
-                    print(f"[{em.type}.{i}] seed={seed + i}")
+                # Workers need the IPC handles, not the parent process's model.
+                def creator(i, worker_seed, ienv=ienv, env_kwargs=em.kwargs, offset=offset, wrapper_kwargs=wrapper_kwargs):
+                    print(f"[torch_model.{i}] seed={worker_seed}")
                     env = VcmiEnv(
-                        **dict(em.kwargs, seed=seed + i),
+                        **dict(env_kwargs, seed=worker_seed),
                         opponent="OTHER_ENV",
                         vcmienv_logtag=f"{logprefix}env.{ienv}.{i}"
                     )
 
-                    env = DualEnvWrapper(
-                        env,
-                        env_id=i,
-                        num_envs=em.num,
-                        node_names=node_names,
-                        edge_keys=edge_keys,
-                        controller_env_cond=controller_env_cond,
-                        controller_act_cond=controller_act_cond,
-                        shm_name_states=shm_name_states,
-                        shm_name_actions=shm_name_actions,
-                        shm_name_num_nodes=shm_name_num_nodes,
-                        shm_name_num_edges=shm_name_num_edges,
-                        shm_name_num_active_action_ids=shm_name_num_active_action_ids,
-                        shm_name_active_action_ids=shm_name_active_action_ids,
-                        shm_names_nodes=shm_names_nodes,
-                        shm_names_edges=shm_names_edges,
-                        logprefix=logprefix,
-                    )
-                    return env
+                    return DualEnvWrapper(env, env_id=offset + i, **wrapper_kwargs)
             else:
                 raise RuntimeError(f"Unknown em.type: {em.type}")
 
-            env_creators.extend([partial(creator, i) for i in range(em.num)])
+            env_creators.extend(partial(creator, i, group_seed + i) for i in range(em.num))
 
         def env_creator_wrapper(env_creator):
             if os.getpid() == pid:
@@ -782,8 +779,8 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
         super().__init__(funcs, daemon=True, autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)  # type: ignore[arg-type]
 
     def _raise_if_controller_thread_failed(self):
-        if self.controller:
-            self.controller.raise_if_thread_failed()
+        for controller in self.controllers.values():
+            controller.raise_if_thread_failed()
 
     def reset(self, *args, **kwargs):
         self._raise_if_controller_thread_failed()
@@ -797,20 +794,23 @@ class DualVecEnv(gym.vector.AsyncVectorEnv):
         self._raise_if_controller_thread_failed()
         return result
 
-    def reload_model(self, *args, **kwargs):
+    def reload_model(self, *args, model_loader=None, **kwargs):
         self._raise_if_controller_thread_failed()
-        if self.controller:
-            self.controller.reload_model(*args, **kwargs)
+        if model_loader is not None:
+            self.controllers[model_loader].reload_model(*args, **kwargs)
+        elif self.controllers:
+            assert len(self.controllers) == 1, "model_loader is required with multiple opponent models"
+            next(iter(self.controllers.values())).reload_model(*args, **kwargs)
 
     def close(self, *args, **kwargs):
-        if self.controller and "terminate" not in kwargs:
+        if self.controllers and "terminate" not in kwargs:
             kwargs["terminate"] = True
 
         try:
             super().close(*args, **kwargs)
         finally:
-            if self.controller:
-                self.controller.close()
+            for controller in self.controllers.values():
+                controller.close()
 
 
 def main():

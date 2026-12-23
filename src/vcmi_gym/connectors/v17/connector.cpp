@@ -29,7 +29,8 @@ namespace Connector::V17 {
                 bool,                   // randomArmies
                 int,                    // randomArmyValueMin
                 int,                    // randomArmyValueMax
-                int,                    // randomArmyTargetVar
+                double,                 // targetTol
+                double,                 // targetJitter
                 float,                  // leftTargetMod
                 float,                  // rightTargetMod
                 int,                    // leftUniformChance
@@ -74,7 +75,8 @@ namespace Connector::V17 {
                 py::arg("randomArmies"),
                 py::arg("randomArmyValueMin"),
                 py::arg("randomArmyValueMax"),
-                py::arg("randomArmyTargetVar"),
+                py::arg("targetTol"),
+                py::arg("targetJitter"),
                 py::arg("leftTargetMod"),
                 py::arg("rightTargetMod"),
                 py::arg("leftUniformChance"),
