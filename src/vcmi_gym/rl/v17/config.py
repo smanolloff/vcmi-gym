@@ -62,13 +62,8 @@ train_env_kwargs = {
 
 eval_env_kwargs = dict(
     train_env_kwargs,
-    mapname="gym/ml-eval.vmap",
     seed=42,  # Each eval vector env adds the worker index to this base.
-    # Turn everything off by default => env variants must explicitly enable those
-    random_heroes=0,
     town_chance=0,
-    mirror_armies=False,
-    random_armies=False,
     target_jitter=0.0,
     user_timeout=300 + eval_interval_s,  # must be >= eval.interval_s + 300
     vcmi_timeout=300 + eval_interval_s,  # must be >= eval.interval_s + 300
@@ -119,39 +114,59 @@ config = {
     "eval": {
         "interval_s": eval_interval_s,
         "env_variants": {
-            "BattleAI.prebalanced": {
+            "BattleAI_balanced/attacker": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "BattleAI",
                     "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1)
+                    "kwargs": dict(
+                        eval_env_kwargs,
+                        random_armies=False,
+                        random_heroes=1,
+                        mapname="gym/ml-mini.vmap",
+                        role="attacker",
+                    )
                 }
             },
-            "BattleAI": {
+            "BattleAI_balanced/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "BattleAI",
                     "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=1.0)
+                    "kwargs": dict(
+                        eval_env_kwargs,
+                        random_armies=False,
+                        random_heroes=1,
+                        mapname="gym/ml-mini.vmap",
+                        role="defender",
+                    )
                 }
             },
-            "BattleAI.underdog": {
+            "BattleAI_1.0/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "BattleAI",
-                    "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=0.5)
+                    "num": 3,
+                    "kwargs": dict(eval_env_kwargs, role="defender", target_mod=1.0)
                 }
             },
-            "BattleAI.favorite": {
+            "BattleAI_0.5/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "BattleAI",
-                    "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_heroes=1, random_armies=True, target_mod=1.5)
+                    "num": 3,
+                    "kwargs": dict(eval_env_kwargs, role="defender", target_mod=0.5)
                 }
             },
-            "MMAI.attacker": {
+            "BattleAI.1.5/defender": {
+                "num_vsteps": 2000,
+                "env_meta": {
+                    "type": "BattleAI",
+                    "num": 3,
+                    "kwargs": dict(eval_env_kwargs, role="defender", target_mod=1.5)
+                }
+            },
+            "MMAI/attacker": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     # XXX: can't use v15 torch opponent => use onnx (CPU, so num=1)
@@ -159,39 +174,37 @@ config = {
                     "num": 1,
                     "kwargs": dict(
                         eval_env_kwargs,
-                        random_heroes=True,
                         role="attacker",
                         opponent_model="data/v15/defender-zvyspars-202610152155.onnx"
                     ),
                 }
             },
-            "MMAI.defender": {
+            "MMAI/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "onnx_model",
                     "num": 1,
                     "kwargs": dict(
                         eval_env_kwargs,
-                        random_heroes=True,
                         role="defender",
                         opponent_model="data/v15/attacker-pdpspars-202610132318.onnx"
                     ),
                 }
             },
-            "VIPBot": {
+            "VIPBot/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "VIPBot",
                     "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_armies=True)
+                    "kwargs": dict(eval_env_kwargs, role="defender")
                 }
             },
-            "HARBot": {
+            "HARBot/defender": {
                 "num_vsteps": 2000,
                 "env_meta": {
                     "type": "HARBot",
                     "num": 5,
-                    "kwargs": dict(eval_env_kwargs, random_armies=True)
+                    "kwargs": dict(eval_env_kwargs, role="defender")
                 }
             },
         }
